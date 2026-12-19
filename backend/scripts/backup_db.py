@@ -1,8 +1,8 @@
-import sqlite3
+"""Optional Drive upload of a verified Docker Compose PostgreSQL backup."""
+import subprocess
 import logging
 import pickle
 from pathlib import Path
-from datetime import datetime, timezone
 
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -10,21 +10,19 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-#local
-SOURCE_DB = Path(r"D:\SLAW\LAW---chatbot\backend\data\slaw_gemini.db")  # file database gốc
-LOCAL_BACKUP_DIR = Path(r"D:\SLAW\LAW---chatbot\backend\backup\local")
+BACKEND = Path(__file__).resolve().parents[1]
+LOCAL_BACKUP_DIR = BACKEND / "backup" / "local"
 LOCAL_BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
-#oauth (thay cho service account)
-CLIENT_SECRET_FILE = Path(r"D:\SLAW\LAW---chatbot\backend\client_secret.json")
-TOKEN_FILE = Path(r"D:\SLAW\LAW---chatbot\backend\token.pickle")
+CLIENT_SECRET_FILE = BACKEND / "client_secret.json"
+TOKEN_FILE = BACKEND / "token.pickle"
 DRIVE_FOLDER_ID = "1Xr06V2Ja3BO_jH8jgEdCo_SP6PiakWEG"
 DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 MAX_LOCAL_BACKUPS = 7  # giu 7 ban local gan nhat (backup hang ngay)
 MAX_DRIVE_BACKUPS = 7  # giu 7 ban tren Drive gan nhat, dong bo voi local
 
-LOG_FILE = Path(r"D:\SLAW\LAW---chatbot\backend\backup\backup.log")
+LOG_FILE = BACKEND / "backup" / "backup.log"
 LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(
@@ -40,26 +38,14 @@ logger = logging.getLogger("backup")
 
 #local backup
 def backup_to_local() -> Path:
-    if not SOURCE_DB.exists():
-        raise FileNotFoundError(f"Db nguon khong ton tai: {SOURCE_DB}")
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    backup_path = LOCAL_BACKUP_DIR / f"state_{timestamp}.db"
-    conn = sqlite3.connect(SOURCE_DB, timeout=30)
-    conn.execute("PRAGMA busy_timeout = 30000;")
-    try:
-        conn.execute("VACUUM INTO ?", (str(backup_path),))
-    finally:
-        conn.close()
-    return backup_path
-
-
-def verify(backup_path: Path) -> bool:
-    conn = sqlite3.connect(backup_path)
-    try:
-        result = conn.execute("PRAGMA integrity_check;").fetchone()  # tim loi hoac ban ghi bi thieu
-        return result[0] == "ok"
-    finally:
-        conn.close()
+    result = subprocess.run(
+        ["docker", "compose", "run", "--rm", "-T", "backup"],
+        cwd=BACKEND.parent, check=True, capture_output=True, text=True,
+    )
+    path = LOCAL_BACKUP_DIR / Path(result.stdout.strip().splitlines()[-1]).name
+    if not path.is_file() or path.suffix != ".dump":
+        raise RuntimeError("Missing PostgreSQL dump")
+    return path
 
 
 #oauth 
@@ -97,7 +83,7 @@ def upload_to_drive(local_path: Path):
         "name": local_path.name,
         "parents": [DRIVE_FOLDER_ID],
     }
-    media = MediaFileUpload(str(local_path), mimetype="application/x-sqlite3", resumable=True)
+    media = MediaFileUpload(str(local_path), mimetype="application/octet-stream", resumable=True)
     uploaded = service.files().create(
         body=file_metadata, media_body=media, fields="id"
     ).execute()
@@ -106,7 +92,7 @@ def upload_to_drive(local_path: Path):
 
 # ===== xoa backup cu (local) =====
 def rotate_local_backups() -> None:
-    backups = sorted(LOCAL_BACKUP_DIR.glob("state_*.db"))
+    backups = sorted(LOCAL_BACKUP_DIR.glob("state_*.dump"))
     if len(backups) > MAX_LOCAL_BACKUPS:
         for old_backup in backups[:-MAX_LOCAL_BACKUPS]:
             try:
@@ -124,7 +110,7 @@ def rotate_drive_backups(service) -> None:
     query = (
         f"'{DRIVE_FOLDER_ID}' in parents "
         f"and name contains 'state_' "
-        f"and trashed = false"
+        f"and name contains '.dump' and trashed = false"
     )
     try:
         results = service.files().list(
@@ -159,11 +145,6 @@ def run_backup() -> None:
         logger.exception("Backup local that bai")
         return
     logger.info("Backup local thanh cong: %s", backup_path)
-
-    if not verify(backup_path):
-        logger.error("Backup loi intergrity check, KHONG upload len Drive: %s", backup_path)
-        backup_path.unlink()
-        return
 
     try:
         file_id, service = upload_to_drive(backup_path)

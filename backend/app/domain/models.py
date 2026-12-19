@@ -105,7 +105,7 @@ class ChunkDetail:
     token_count: int
     created_at: str
     # Gán cùng giá trị document.linh_vuc cho mọi chunk của document đó, để
-    # VectorRepository có thể filter theo lĩnh vực ngay ở tầng Chroma.
+    # VectorRepository có thể filter theo lĩnh vực ngay ở tầng PostgreSQL.
     linh_vuc: str | None = None
     document_type: str | None = None
 

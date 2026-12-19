@@ -1,10 +1,8 @@
 from __future__ import annotations
-import sqlite3
+
 import uuid
-from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Any, Sequence
 
 from app.domain.models import (
     DocumentRecord,
@@ -15,6 +13,7 @@ from app.domain.models import (
     HistoryRecord,
     utc_now,
 )
+from app.repositories.database import Repository
 
 
 def _to_iso(value: datetime) -> str:
@@ -25,101 +24,9 @@ def _from_iso(value: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
-class HistoryRepository:
-    """Lưu lịch sử hội thoại, tài liệu và tin nhắn trong SQLite."""
-
-    def __init__(self, database_path: Path) -> None:
-        self.database_path = database_path
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        self._initialize_schema()
-
-    @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.database_path, timeout=30)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        try:
-            yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
-
-    def _initialize_schema(self) -> None:
-        with self._connection() as connection:
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS history (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    title TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    deleted_at TEXT,
-                    FOREIGN KEY(user_id)
-                        REFERENCES users(id)
-                        ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_history_user ON history(user_id);
-
-                CREATE TABLE IF NOT EXISTS documents (
-                    id TEXT PRIMARY KEY,
-                    history_id TEXT NOT NULL,
-                    file_name TEXT NOT NULL,
-                    mime_type TEXT NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    chunk_count INTEGER NOT NULL DEFAULT 0,
-                    error_message TEXT,
-                    created_at TEXT NOT NULL,
-                    linh_vuc TEXT,
-                    graph_status TEXT NOT NULL DEFAULT 'pending',
-                    graph_error TEXT,
-                    FOREIGN KEY(history_id) REFERENCES history(id)
-                        ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_documents_history
-                    ON documents(history_id);
-
-                CREATE TABLE IF NOT EXISTS messages (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    history_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    sources TEXT,
-                    created_at TEXT NOT NULL,
-                    FOREIGN KEY(history_id) REFERENCES history(id)
-                        ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_messages_history
-                    ON messages(history_id, id);
-                """
-            )
-            # Migration cho csdl đã tồn tại từ trước khi có cột linh_vuc — CREATE
-            # TABLE IF NOT EXISTS ở trên không thêm cột vào bảng đã có sẵn.
-            try:
-                connection.execute("ALTER TABLE documents ADD COLUMN linh_vuc TEXT")
-            except sqlite3.OperationalError:
-                pass  # cột đã tồn tại
-
-            for statement in (
-                "ALTER TABLE documents ADD COLUMN graph_status TEXT NOT NULL DEFAULT 'pending'",
-                "ALTER TABLE documents ADD COLUMN graph_error TEXT",
-                "ALTER TABLE history ADD COLUMN deleted_at TEXT",
-            ):
-                try:
-                    connection.execute(statement)
-                except sqlite3.OperationalError:
-                    pass
-            connection.execute(
-                "CREATE INDEX IF NOT EXISTS idx_history_deleted_at ON history(deleted_at)"
-            )
-
+class HistoryRepository(Repository):
     @staticmethod
-    def _history_from_row(row: sqlite3.Row) -> HistoryRecord:
+    def _history_from_row(row: dict[str, Any]) -> HistoryRecord:
         return HistoryRecord(
             id=row["id"],
             user_id=row["user_id"],
@@ -131,7 +38,7 @@ class HistoryRepository:
         )
 
     @staticmethod
-    def _document_from_row(row: sqlite3.Row) -> DocumentRecord:
+    def _document_from_row(row: dict[str, Any]) -> DocumentRecord:
         return DocumentRecord(
             id=row["id"],
             history_id=row["history_id"],
@@ -148,7 +55,7 @@ class HistoryRepository:
         )
 
     @staticmethod
-    def _message_from_row(row: sqlite3.Row) -> MessageRecord:
+    def _message_from_row(row: dict[str, Any]) -> MessageRecord:
         return MessageRecord(
             id=int(row["id"]),
             history_id=row["history_id"],
@@ -172,7 +79,7 @@ class HistoryRepository:
             connection.execute(
                 """
                 INSERT INTO history(id, user_id, title,status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 """,
                 (
                     history.id,
@@ -188,7 +95,7 @@ class HistoryRepository:
     def get_history(
         self, history_id: str, *, include_deleted: bool = False
     ) -> HistoryRecord | None:
-        query = "SELECT * FROM history WHERE id = ?"
+        query = "SELECT * FROM history WHERE id = %s"
         if not include_deleted:
             query += " AND deleted_at IS NULL"
         with self._connection() as connection:
@@ -199,17 +106,17 @@ class HistoryRepository:
         now = utc_now()
         with self._connection() as connection:
             connection.execute(
-                """UPDATE history SET status = ?, updated_at = ?
-                   WHERE id = ? AND deleted_at IS NULL""",
+                """UPDATE history SET status = %s, updated_at = %s
+                   WHERE id = %s AND deleted_at IS NULL""",
                 (status, _to_iso(now), history_id),
             )
         return self.get_history(history_id)
 
     def list_histories_by_user(self, user_id: str, status: str | None = None) -> list[HistoryRecord]:
-        query = "SELECT * FROM history WHERE user_id = ? AND deleted_at IS NULL"
+        query = "SELECT * FROM history WHERE user_id = %s AND deleted_at IS NULL"
         params: list[object] = [user_id]
         if status:
-            query += " AND status = ?"
+            query += " AND status = %s"
             params.append(status)
         query += " ORDER BY updated_at DESC"
         with self._connection() as connection:
@@ -223,8 +130,8 @@ class HistoryRepository:
                 connection.execute(
                     """
                     UPDATE history
-                    SET updated_at = ?, title = ?
-                    WHERE id = ? AND deleted_at IS NULL
+                    SET updated_at = %s, title = %s
+                    WHERE id = %s AND deleted_at IS NULL
                     """,
                     (_to_iso(now), title, history_id),
                 )
@@ -232,8 +139,8 @@ class HistoryRepository:
                 connection.execute(
                     """
                     UPDATE history
-                    SET updated_at = ?
-                    WHERE id = ? AND deleted_at IS NULL
+                    SET updated_at = %s
+                    WHERE id = %s AND deleted_at IS NULL
                     """,
                     (_to_iso(now), history_id),
                 )
@@ -244,8 +151,8 @@ class HistoryRepository:
         with self._connection() as connection:
             cursor = connection.execute(
                 """UPDATE history
-                   SET deleted_at = ?, updated_at = ?
-                   WHERE id = ? AND deleted_at IS NULL""",
+                   SET deleted_at = %s, updated_at = %s
+                   WHERE id = %s AND deleted_at IS NULL""",
                 (_to_iso(now), _to_iso(now), history_id),
             )
         return cursor.rowcount > 0
@@ -258,7 +165,7 @@ class HistoryRepository:
                 """SELECT * FROM history
                    WHERE deleted_at IS NOT NULL
                    ORDER BY deleted_at DESC
-                   LIMIT ? OFFSET ?""",
+                   LIMIT %s OFFSET %s""",
                 (limit, offset),
             ).fetchall()
         return [self._history_from_row(row) for row in rows]
@@ -268,8 +175,8 @@ class HistoryRepository:
         with self._connection() as connection:
             cursor = connection.execute(
                 """UPDATE history
-                   SET deleted_at = NULL, updated_at = ?
-                   WHERE id = ? AND deleted_at IS NOT NULL""",
+                   SET deleted_at = NULL, updated_at = %s
+                   WHERE id = %s AND deleted_at IS NOT NULL""",
                 (_to_iso(now), history_id),
             )
         if cursor.rowcount == 0:
@@ -304,7 +211,7 @@ class HistoryRepository:
                 INSERT INTO documents(
                     id, history_id, file_name, mime_type, size_bytes,
                     status, chunk_count, error_message, created_at, linh_vuc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     document.id,
@@ -332,8 +239,8 @@ class HistoryRepository:
             connection.execute(
                 """
                 UPDATE documents
-                SET status = ?, chunk_count = ?, error_message = ?
-                WHERE id = ?
+                SET status = %s, chunk_count = %s, error_message = %s
+                WHERE id = %s
                 """,
                 (status, chunk_count, error_message, document_id),
             )
@@ -348,7 +255,7 @@ class HistoryRepository:
         loại thất bại hoặc model không chắc chắn."""
         with self._connection() as connection:
             connection.execute(
-                "UPDATE documents SET linh_vuc = ? WHERE id = ?",
+                "UPDATE documents SET linh_vuc = %s WHERE id = %s",
                 (linh_vuc, document_id),
             )
         return self.get_document(document_id)
@@ -358,7 +265,7 @@ class HistoryRepository:
     ) -> DocumentRecord | None:
         with self._connection() as connection:
             connection.execute(
-                "UPDATE documents SET graph_status = ?, graph_error = ? WHERE id = ?",
+                "UPDATE documents SET graph_status = %s, graph_error = %s WHERE id = %s",
                 (status, error_message, document_id),
             )
         return self.get_document(document_id)
@@ -366,7 +273,7 @@ class HistoryRepository:
     def get_document(self, document_id: str) -> DocumentRecord | None:
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT * FROM documents WHERE id = ?", (document_id,)
+                "SELECT * FROM documents WHERE id = %s", (document_id,)
             ).fetchone()
         return self._document_from_row(row) if row else None
 
@@ -375,7 +282,7 @@ class HistoryRepository:
             rows = connection.execute(
                 """
                 SELECT * FROM documents
-                WHERE history_id = ?
+                WHERE history_id = %s
                 ORDER BY created_at ASC
                 """,
                 (history_id,),
@@ -387,19 +294,18 @@ class HistoryRepository:
         history_id: str,
         statuses: Sequence[str] | None = None,
     ) -> int:
-        query = "SELECT COUNT(*) FROM documents WHERE history_id = ?"
+        query = "SELECT COUNT(*) AS total FROM documents WHERE history_id = %s"
         params: list[object] = [history_id]
         if statuses:
-            placeholders = ",".join("?" for _ in statuses)
-            query += f" AND status IN ({placeholders})"
-            params.extend(statuses)
+            query += " AND status = ANY(%s)"
+            params.append(list(statuses))
         with self._connection() as connection:
-            return int(connection.execute(query, params).fetchone()[0])
+            return int(connection.execute(query, params).fetchone()["total"])
 
     def delete_document(self, history_id: str, document_id: str) -> bool:
         with self._connection() as connection:
             cursor = connection.execute(
-                "DELETE FROM documents WHERE id = ? AND history_id = ?",
+                "DELETE FROM documents WHERE id = %s AND history_id = %s",
                 (document_id, history_id),
             )
         return cursor.rowcount > 0
@@ -417,11 +323,11 @@ class HistoryRepository:
             cursor = connection.execute(
                 """
                 INSERT INTO messages(history_id, role, content, sources, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s) RETURNING id
                 """,
                 (history_id, role_value, content,sources, _to_iso(now)),
             )
-            message_id = int(cursor.lastrowid)
+            message_id = int(cursor.fetchone()["id"])
         return MessageRecord(
             id=message_id,
             history_id=history_id,
@@ -441,7 +347,7 @@ class HistoryRepository:
                 rows = connection.execute(
                     """
                     SELECT * FROM messages
-                    WHERE history_id = ? ORDER BY id ASC
+                    WHERE history_id = %s ORDER BY id ASC
                     """,
                     (history_id,),
                 ).fetchall()
@@ -450,8 +356,8 @@ class HistoryRepository:
                     """
                     SELECT * FROM (
                         SELECT * FROM messages
-                        WHERE history_id = ?
-                        ORDER BY id DESC LIMIT ?
+                        WHERE history_id = %s
+                        ORDER BY id DESC LIMIT %s
                     ) ORDER BY id ASC
                     """,
                     (history_id, limit),

@@ -54,9 +54,7 @@ class Settings:
     rerank_batch_size: int
     rerank_max_length: int
 
-    sqlite_path: Path
-    chroma_persist_dir: Path
-    chroma_collection_name: str
+    database_url: str
     upload_temp_dir: Path
 
     max_file_size_bytes: int
@@ -82,6 +80,7 @@ class Settings:
             ).split(",")
             if item.strip()
         )
+        api_key = os.getenv("GEMINI_API_KEY", "").strip()
         settings = cls(
             app_name=os.getenv("APP_NAME", "SLaw RAG API"),
             app_version=os.getenv("APP_VERSION", "2.0.0"),
@@ -89,7 +88,7 @@ class Settings:
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
             api_prefix=os.getenv("API_PREFIX", "/api/v1"),
             cors_origins=origins,
-            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_api_key="" if api_key == "COPY_YOUR_GEMINI_KEY" else api_key,
             gemini_retry_count=max(
                 1, int(os.getenv("GEMINI_RETRY_COUNT", "5"))
             ),
@@ -136,16 +135,7 @@ class Settings:
             rerank_max_length=max(
                 128, int(os.getenv("RERANK_MAX_LENGTH", "1024"))
             ),
-            sqlite_path=_resolve_path(
-                os.getenv("SQLITE_PATH"), "data/slaw_gemini.db"
-            ),
-            chroma_persist_dir=_resolve_path(
-                os.getenv("CHROMA_PERSIST_DIR"), "data/chroma_gemini"
-            ),
-            chroma_collection_name=os.getenv(
-                "CHROMA_COLLECTION_NAME",
-                "slaw_documents_gemini_embedding_001_768_v1",
-            ),
+            database_url=os.getenv("DATABASE_URL", ""),
             upload_temp_dir=_resolve_path(os.getenv("UPLOAD_TEMP_DIR"), "data/tmp"),
             max_file_size_bytes=int(os.getenv("MAX_FILE_SIZE_MB", "10"))
             * 1024
@@ -172,8 +162,6 @@ class Settings:
         return settings
 
     def ensure_directories(self) -> None:
-        self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
-        self.chroma_persist_dir.mkdir(parents=True, exist_ok=True)
         self.upload_temp_dir.mkdir(parents=True, exist_ok=True)
 
     @property

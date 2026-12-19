@@ -17,7 +17,7 @@ from app.services.legal_graph_service import LegalGraphService
 
 
 class IndexingService:
-    """Điều phối parse -> chunk -> embedding -> Chroma cho một file."""
+    """Điều phối parse -> chunk -> embedding -> pgvector cho một file."""
 
     def __init__(
         self,

@@ -2,7 +2,9 @@
 
 import "./SignUp.css";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useMemo, useState, type FormEvent } from "react";
+import { register } from "../Home/api";
 
 function AuthBrand() {
   return (
@@ -32,12 +34,15 @@ function AuthBrand() {
 }
 
 export default function SignupPage() {
+  const router = useRouter();
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [acceptedTerms, setAcceptedTerms] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isError, setIsError] = useState(false);
   const [message, setMessage] = useState("");
 
   const passwordsMatch =
@@ -55,43 +60,32 @@ export default function SignupPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!isValid) return;
+    if (!isValid || isSubmitting) return;
+    setIsSubmitting(true);
+    setIsError(false);
     setMessage("");
 
     try {
-      const response = await fetch(
-        `${process.env.NEXT_PUBLIC_AUTH_API_BASE_URL}/register`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            full_name: fullName.trim(),
-            email: email.trim(),
-            password: password,
-            confirm_password: confirmPassword,
-          }),
-        },
-      );
-      const payload = await response.json();
-      if(!response.ok) {
-        throw new Error(
-          payload?.detail ||
-            payload?.error?.message ||
-            payload?.message ||`Đăng ký thất bại (${response.status}).`,
-        );
-      }
-      setMessage("Đăng ký thành công. Vui lòng kiểm tra email để xác nhận tài khoản.");
+      await register({
+        full_name: fullName.trim(),
+        email: email.trim(),
+        password,
+        confirm_password: confirmPassword,
+      });
+      setIsError(false);
+      setMessage("Đăng ký thành công. Đang chuyển đến trang đăng nhập…");
       window.setTimeout(() => {
-        window.location.href = "/";
-      }, 800);
-    }catch (error) {
+        router.push("/");
+      }, 900);
+    } catch (error) {
+      setIsError(true);
       setMessage(
         error instanceof Error
           ? error.message
           : "Đăng ký thất bại. Vui lòng thử lại.",
       );
+    } finally {
+      setIsSubmitting(false);
     }
   }
 
@@ -190,14 +184,22 @@ export default function SignupPage() {
                 </span>
               </label>
 
-              <button className="submit-button" type="submit" disabled={!isValid}>
-                Đăng ký
+              <button
+                className="submit-button"
+                type="submit"
+                disabled={!isValid || isSubmitting}
+              >
+                {isSubmitting ? "Đang đăng ký…" : "Đăng ký"}
               </button>
 
               <p className="switch-copy">
                 Đã có tài khoản? <Link href="/">Đăng nhập</Link>
               </p>
-              <p className="form-message" role="status" aria-live="polite">
+              <p
+                className={`form-message ${isError ? "is-error" : ""}`}
+                role={isError ? "alert" : "status"}
+                aria-live="polite"
+              >
                 {message}
               </p>
             </form>

@@ -1,1 +1,1 @@
-"""Các tầng lưu trữ SQLite và Chroma."""
+"""Các tầng lưu trữ PostgreSQL và pgvector."""

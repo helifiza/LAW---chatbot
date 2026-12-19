@@ -20,7 +20,7 @@ from app.services.rag_service import (
     ANTI_HALLUCINATION_ANSWER,
     NOT_FOUND_ANSWER,
 )
-
+from tests.postgres import database_for
 
 
 class FakeEmbeddingService:
@@ -123,13 +123,13 @@ class RagServiceTestBase(unittest.TestCase):
 
         logger = logging.getLogger("test.rag_service")
 
-        self.histories = HistoryRepository(root / "state.db")
-        user = UserRepository(root / "state.db").create_user(
+        database = database_for(self)
+        self.histories = HistoryRepository(database)
+        user = UserRepository(database).create_user(
             "Test", "test@example.com", "hash"
         )
-        self.vectors = VectorRepository(root / "chroma", "rag_service_test", "fake-model")
-        self.addCleanup(self.vectors.close)
-        self.history_service = HistoryService(self.histories, self.vectors, logger)
+        self.vectors = VectorRepository(database)
+        self.history_service = HistoryService(self.histories, logger)
         self.embeddings = FakeEmbeddingService()
         self.indexing = IndexingService(
             self.history_service,

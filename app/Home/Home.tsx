@@ -1,476 +1,662 @@
 "use client";
 
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
-  type ReactNode,
 } from "react";
 import { useRouter } from "next/navigation";
-import "./Chat.css";
+import { Icon, SlawEmblem, type IconName } from "../components/Icons";
+import { LegalGraphPanel } from "./LegalGraphPanel";
+import { LegalMarkdown } from "./LegalMarkdown";
 import styles from "./Home.module.css";
 import {
   ApiError,
+  HISTORY_STORAGE_KEY,
+  archiveHistory,
   askHistoryQuestion,
   clearHistoryDocuments,
-  archiveHistory,
+  clearStoredSession,
   closeHistory,
   createHistory,
   deleteHistoryDocument,
+  formatQueryIntent,
+  getHealth,
   getHistory,
   getLegalGraph,
-  logout,
-  uploadHistoryDocuments,
+  isUnauthorizedError,
   listDeletedHistories,
   listHistories,
+  logout,
+  readStoredUser,
+  rebuildDocumentGraph,
+  reopenHistory,
   restoreDeletedHistory,
-  type DeletedHistorySummary,
-  type HistorySummary,
+  uploadHistoryDocuments,
   type ApiDocument,
+  type DeletedHistorySummary,
+  type HealthStatus,
   type HistorySnapshot,
-  type LegalGraphDocument,
+  type HistoryStatus,
+  type HistorySummary,
+  type LegalGraphSnapshot,
+  type QuestionSource,
+  type QuestionTrace,
+  type StoredUser,
 } from "./api";
 
 const MAX_FILES = 5;
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
 const ALLOWED_EXTENSIONS = ["pdf"];
-const HISTORY_STORAGE_KEY = "slaw.rag.history_id";
 
-type StoredUser = {
-  id: string;
-  full_name: string;
-  email: string;
-  role: string;
-};
-
-function storedUser(): StoredUser | null {
-  if (typeof window === "undefined") return null;
-  const stored = window.localStorage.getItem("slaw.user");
-  if (!stored) return null;
-  try {
-    const user = JSON.parse(stored) as Partial<StoredUser>;
-    return user.id && user.role
-      ? {
-          id: user.id,
-          full_name: user.full_name ?? user.id,
-          email: user.email ?? "",
-          role: user.role,
-        }
-      : null;
-  } catch {
-    window.localStorage.removeItem("slaw.user");
-    return null;
-  }
-}
-
-function formatDisplayName(value: string): string {
-  const words = value
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/đ/g, "d")
-    .replace(/Đ/g, "D")
-    .trim()
-    .split(/\s+/);
-
-  return words.length > 1 ? `${words.at(-1)} ${words[0]}` : words[0];
-}
-
-type MessageSource = { fileName: string; locator: string; excerpt: string };
-type Message = {
+type ChatMessage = {
   id: string;
   role: "user" | "assistant";
   content: string;
+  createdAt?: string;
   attachments?: string[];
-  sources?: MessageSource[];
+  sources?: QuestionSource[];
+  trace?: QuestionTrace | null;
   error?: boolean;
+  retryQuestion?: string;
 };
 
-const INITIAL_MESSAGES: Message[] = [
+type LegalPromptSuggestion = {
+  category: string;
+  icon: IconName;
+  prompt: string;
+};
+
+const SINGLE_DOC_PROMPTS: LegalPromptSuggestion[] = [
   {
-    id: "welcome",
-    role: "assistant",
-    content:
-      "Xin chào! Hãy tải tài liệu lên, chờ hệ thống lập chỉ mục, sau đó đặt câu hỏi. Phiên hiện tại sẽ giữ tài liệu và lịch sử chat khi bạn tải lại trang.",
+    category: "Tóm tắt văn bản",
+    icon: "bookOpen",
+    prompt:
+      "Tóm tắt phạm vi điều chỉnh, đối tượng áp dụng và các nội dung cốt lõi của văn bản này.",
+  },
+  {
+    category: "Tra cứu quy định",
+    icon: "scales",
+    prompt:
+      "Các điều kiện, quyền hạn, nghĩa vụ và trường hợp ngoại lệ đáng chú ý nhất trong tài liệu là gì?",
+  },
+  {
+    category: "Kiểm tra hiệu lực",
+    icon: "shieldCheck",
+    prompt:
+      "Văn bản này có hiệu lực thi hành từ thời điểm nào và có điều khoản chuyển tiếp gì không?",
+  },
+  {
+    category: "Quan hệ pháp lý",
+    icon: "graph",
+    prompt:
+      "Liệt kê các văn bản được căn cứ, sửa đổi, bổ sung, thay thế hoặc bãi bỏ trong tài liệu đã tải lên.",
   },
 ];
 
-const SUGGESTIONS = [
-  "Tóm tắt nội dung quan trọng nhất",
-  "Liệt kê các khái niệm chính",
-  "Tạo 5 câu hỏi ôn tập",
-];
-
-const ICONS: Record<string, ReactNode> = {
-  plus: (
-    <>
-      <path d="M12 5v14" />
-      <path d="M5 12h14" />
-    </>
-  ),
-  upload: (
-    <>
-      <path d="M12 16V4" />
-      <path d="m7 9 5-5 5 5" />
-      <path d="M5 15v4h14v-4" />
-    </>
-  ),
-  file: (
-    <>
-      <path d="M6 2h8l4 4v16H6z" />
-      <path d="M14 2v5h5" />
-      <path d="M9 13h6M9 17h6" />
-    </>
-  ),
-  trash: (
-    <>
-      <path d="M4 7h16M9 7V4h6v3M7 7l1 14h8l1-14" />
-      <path d="M10 11v6M14 11v6" />
-    </>
-  ),
-  user: (
-    <>
-      <circle cx="12" cy="8" r="4" />
-      <path d="M4 21c.6-5 3.3-7 8-7s7.4 2 8 7" />
-    </>
-  ),
-  bot: (
-    <>
-      <rect x="4" y="7" width="16" height="13" rx="4" />
-      <path d="M12 3v4M8 12h.01M16 12h.01M8 16h8" />
-    </>
-  ),
-  menu: <path d="M4 7h16M4 12h16M4 17h16" />,
-  close: <path d="m6 6 12 12M18 6 6 18" />,
-  clip: (
-    <path d="m20 11-8.5 8.5a5 5 0 0 1-7-7L14 3a3.5 3.5 0 0 1 5 5l-9.5 9.5a2 2 0 0 1-3-3L15 6" />
-  ),
-  send: (
-    <>
-      <path d="m22 2-7 20-4-9-9-4z" />
-      <path d="M22 2 11 13" />
-    </>
-  ),
-  sparkle: (
-    <>
-      <path d="m12 3 1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5z" />
-      <path d="m19 15 .7 2.3L22 18l-2.3.7L19 21l-.7-2.3L16 18l2.3-.7z" />
-    </>
-  ),
-  check: (
-    <>
-      <circle cx="12" cy="12" r="9" />
-      <path d="m8 12 2.5 2.5L16 9" />
-    </>
-  ),
-  alert: (
-    <>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M12 7v6M12 17h.01" />
-    </>
-  ),
-  history: (
-    <>
-      <path d="M3 12a9 9 0 1 0 3-6.7" />
-      <path d="M3 4v5h5" />
-      <path d="M12 7v5l3 3" />
-    </>
-  ),
-  search: (
-    <>
-      <circle cx="11" cy="11" r="7" />
-      <path d="m21 21-4.3-4.3" />
-    </>
-  ),
+const MULTI_DOC_PROMPT: LegalPromptSuggestion = {
+  category: "Đối chiếu đa văn bản",
+  icon: "layers",
+  prompt:
+    "So sánh điểm giống và khác nhau về các quy định chính giữa các văn bản đã tải lên trong phiên.",
 };
 
-function Icon({
-  name,
-  size = 20,
-  strokeWidth = 1.8,
-}: {
-  name: string;
-  size?: number;
-  strokeWidth?: number;
-}) {
-  return (
-    <svg
-      aria-hidden="true"
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={strokeWidth}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      {ICONS[name]}
-    </svg>
-  );
-}
-
-function makeId() {
+function makeId(): string {
   return typeof crypto !== "undefined" && crypto.randomUUID
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function fileSignature(file: File) {
+function fileSignature(file: File): string {
   return `${file.name}-${file.size}`;
 }
-function extensionOf(fileName: string) {
+
+function extensionOf(fileName: string): string {
   return fileName.split(".").pop()?.toLowerCase() || "";
 }
-function formatFileSize(bytes: number) {
+
+function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
-function documentStatus(document: ApiDocument) {
-  if (document.status === "processing") return "Đang lập chỉ mục";
-  if (document.status === "failed") return "Lỗi lập chỉ mục";
-  if (document.graph_status === "processing" || document.graph_status === "pending") {
-    return `${document.chunk_count} đoạn đã index · đang dựng graph`;
+
+function formatDateTime(iso?: string): string {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleString("vi-VN", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
   }
-  if (document.graph_status === "failed") return `${document.chunk_count} đoạn đã index · graph lỗi`;
-  return `${document.chunk_count} đoạn đã index · graph ${document.graph_status}`;
-}
-function messagesFromSnapshot(snapshot: HistorySnapshot): Message[] {
-  return [
-    ...INITIAL_MESSAGES,
-    ...snapshot.messages.map((message) => ({
-      id: `server-${message.id}`,
-      role: message.role,
-      content: message.content,
-      sources: message.sources?.map((s) => ({
-        fileName: s.file_name,
-        locator: [
-          s.page_number === s.page_end_number
-            ? `Trang ${s.page_number}`
-            : `Trang ${s.page_number}-${s.page_end_number}`,
-          s.dieu,
-          `score=${s.score.toFixed(3)}`,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-        excerpt: s.excerpt,
-      })),
-    })),
-  ];
 }
 
-function formatUpdatedAt (iso: string) {
-  return new Date(iso).toLocaleString("vi-VN",{
-    day: "2-digit",
-    month: "2-digit",
-    year: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
-async function restoreOrCreateHistory(): Promise<HistorySnapshot | null> {
-  const stored = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-  if (stored) {
-    try {
-      return await getHistory(stored);
-    } catch (error) {
-      if (!(error instanceof ApiError) || ![404, 410].includes(error.status))
-        throw error;
-      window.localStorage.removeItem(HISTORY_STORAGE_KEY);
-    }
+function formatShortTime(iso?: string): string {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleTimeString("vi-VN", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
   }
-  return null;
+}
+
+function userInitials(name: string): string {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return "U";
+  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
+}
+
+function formatScoreLabel(score: number): string {
+  if (!Number.isFinite(score)) return "";
+  if (score === 1) return "Toàn văn";
+  if (score >= 0 && score <= 1) return `${Math.round(score * 100)}%`;
+  return `Điểm ${score.toFixed(2)}`;
+}
+
+function describeDocumentStatus(doc: ApiDocument): string {
+  if (doc.status === "processing") return "Đang lập chỉ mục…";
+  if (doc.status === "failed") return "Lỗi lập chỉ mục";
+  const chunks = `${doc.chunk_count} đoạn`;
+  if (doc.graph_status === "processing" || doc.graph_status === "pending") {
+    return `${chunks} · đang dựng đồ thị`;
+  }
+  if (doc.graph_status === "failed") {
+    return `${chunks} · đồ thị lỗi`;
+  }
+  if (doc.graph_status === "ready") {
+    return `${chunks} · đồ thị sẵn sàng`;
+  }
+  return chunks;
+}
+
+function messagesFromSnapshot(snapshot: HistorySnapshot): ChatMessage[] {
+  return snapshot.messages.map((msg) => ({
+    id: `server-${msg.id}`,
+    role: msg.role,
+    content: msg.content,
+    createdAt: msg.created_at,
+    sources: msg.sources ?? undefined,
+  }));
+}
+
+async function restoreStoredHistory(): Promise<HistorySnapshot | null> {
+  const stored = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+  if (!stored) return null;
+  try {
+    return await getHistory(stored);
+  } catch (error) {
+    if (error instanceof ApiError && [404, 410].includes(error.status)) {
+      window.localStorage.removeItem(HISTORY_STORAGE_KEY);
+      return null;
+    }
+    throw error;
+  }
 }
 
 export default function Home() {
   const router = useRouter();
+
+  // Workspace view & panels
   const [view, setView] = useState<"chat" | "history" | "trash">("chat");
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [graphOpen, setGraphOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  // Retrieval options
+  const [topK, setTopK] = useState<number>(8);
+  const [debugTrace, setDebugTrace] = useState<boolean>(false);
+
+  // Auth & system health
+  const [currentUser, setCurrentUser] = useState<StoredUser | null>(null);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [isLoggingOut, setIsLoggingOut] = useState(false);
+
+  // Active conversation state
+  const [historyId, setHistoryId] = useState<string | null>(null);
+  const [historyTitle, setHistoryTitle] = useState<string>(
+    "Phiên tra cứu pháp luật mới",
+  );
+  const [historyStatus, setHistoryStatus] = useState<HistoryStatus>("active");
+  const [documents, setDocuments] = useState<ApiDocument[]>([]);
+  const [legalGraph, setLegalGraph] = useState<LegalGraphSnapshot | null>(null);
+  const [isGraphRefreshing, setIsGraphRefreshing] = useState(false);
+  const [rebuildingDocId, setRebuildingDocId] = useState<string | null>(null);
+  const [pendingIds, setPendingIds] = useState<string[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState("");
+
+  // Loading & interactive states
+  const [isHistoryLoading, setIsHistoryLoading] = useState(true);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isAsking, setIsAsking] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [confirmClearDocs, setConfirmClearDocs] = useState(false);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const [highlightedSourceKey, setHighlightedSourceKey] = useState<
+    string | null
+  >(null);
+  const [expandedAllMessages, setExpandedAllMessages] = useState<
+    Record<string, boolean>
+  >({});
+
+  // History & Admin Trash lists
   const [historyList, setHistoryList] = useState<HistorySummary[]>([]);
   const [deletedHistoryList, setDeletedHistoryList] = useState<
     DeletedHistorySummary[]
   >([]);
   const [isHistoryListLoading, setIsHistoryListLoading] = useState(false);
   const [historySearch, setHistorySearch] = useState("");
-  const [historyId, setHistoryId] = useState<string | null>(null);
-  const [documents, setDocuments] = useState<ApiDocument[]>([]);
-  const [legalDocuments, setLegalDocuments] = useState<LegalGraphDocument[]>([]);
-  const [pendingIds, setPendingIds] = useState<string[]>([]);
-  const [messages, setMessages] = useState<Message[]>(INITIAL_MESSAGES);
-  const [draft, setDraft] = useState("");
-  const [error, setError] = useState("");
-  const [isHistoryLoading, setIsHistoryLoading] = useState(true);
-  const [isUploading, setIsUploading] = useState(false);
-  const [isLoading, setIsLoading] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [currentUser, setCurrentUser] = useState<StoredUser | null>(null);
-  const [showLogout, setShowLogout] = useState(false);
-  const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const initializationRef = useRef<Promise<HistorySnapshot | null> | null>(null);
-  const inputRef = useRef<HTMLInputElement>(null);
+  const [historyFilter, setHistoryFilter] = useState<
+    "all" | "active" | "archived"
+  >("all");
+  const [confirmDeleteHistoryId, setConfirmDeleteHistoryId] = useState<
+    string | null
+  >(null);
+
+  const initializationRef = useRef<Promise<void> | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const settingsRef = useRef<HTMLDivElement>(null);
 
-  const filteredHistoryList = useMemo(
-    () =>
-      historyList.filter((item) =>
-        (item.title || "").toLowerCase().includes(historySearch.toLowerCase()),
-      ),
-    [historyList, historySearch],
+  const handleUnauthorized = useCallback(() => {
+    clearStoredSession();
+    router.replace("/?expired=1");
+  }, [router]);
+
+  const refreshHistoryListSilently = useCallback(async () => {
+    try {
+      const items = await listHistories();
+      setHistoryList(items);
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+      }
+    }
+  }, [handleUnauthorized]);
+
+  const refreshLegalGraph = useCallback(
+    async (targetHistoryId: string) => {
+      setIsGraphRefreshing(true);
+      try {
+        const snapshot = await getLegalGraph(targetHistoryId);
+        setLegalGraph(snapshot);
+      } catch (err) {
+        if (isUnauthorizedError(err)) {
+          handleUnauthorized();
+          return;
+        }
+        setLegalGraph(null);
+      } finally {
+        setIsGraphRefreshing(false);
+      }
+    },
+    [handleUnauthorized],
   );
 
-  const readyDocuments = useMemo(
-    () => documents.filter((item) => item.status === "ready"),
+  // Initial load: health, auth check via /histories, and stored session snapshot
+  useEffect(() => {
+    let active = true;
+
+    getHealth()
+      .then((res) => {
+        if (active) setHealth(res);
+      })
+      .catch(() => undefined);
+
+    const runInit = async () => {
+      const storedProfile = readStoredUser();
+      try {
+        const [histories, snapshot] = await Promise.all([
+          listHistories(),
+          restoreStoredHistory(),
+        ]);
+        if (!active) return;
+        setCurrentUser(storedProfile);
+        setHistoryList(histories);
+        if (snapshot) {
+          setHistoryId(snapshot.history_id);
+          setHistoryTitle(snapshot.title || "Cuộc trò chuyện mới");
+          setHistoryStatus(snapshot.status);
+          setDocuments(snapshot.documents);
+          setMessages(messagesFromSnapshot(snapshot));
+        } else {
+          setHistoryId(null);
+          setHistoryTitle("Phiên tra cứu pháp luật mới");
+          setHistoryStatus("active");
+          setDocuments([]);
+          setMessages([]);
+        }
+      } catch (err) {
+        if (!active) return;
+        if (isUnauthorizedError(err)) {
+          handleUnauthorized();
+          return;
+        }
+        setError(
+          err instanceof Error
+            ? err.message
+            : "Không khởi tạo được không gian làm việc.",
+        );
+      } finally {
+        if (active) setIsHistoryLoading(false);
+      }
+    };
+
+    initializationRef.current ??= runInit();
+    return () => {
+      active = false;
+    };
+  }, [handleUnauthorized]);
+
+  // Close overlays on Escape & outside click for settings popover
+  useEffect(() => {
+    function onKeyDown(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        setSidebarOpen(false);
+        setSettingsOpen(false);
+        setConfirmClearDocs(false);
+        setConfirmDeleteHistoryId(null);
+      }
+    }
+    function onPointerDown(event: MouseEvent) {
+      if (
+        settingsOpen &&
+        settingsRef.current &&
+        event.target instanceof Node &&
+        !settingsRef.current.contains(event.target)
+      ) {
+        setSettingsOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("mousedown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("mousedown", onPointerDown);
+    };
+  }, [settingsOpen]);
+
+  // Scroll to bottom when messages or asking state changes
+  useEffect(() => {
+    if (view === "chat") {
+      bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [messages.length, isAsking, view]);
+
+  // Auto-resize composer textarea
+  useEffect(() => {
+    if (!textareaRef.current) return;
+    textareaRef.current.style.height = "0px";
+    textareaRef.current.style.height = `${Math.min(
+      textareaRef.current.scrollHeight,
+      150,
+    )}px`;
+  }, [draft]);
+
+  // Poll while ANY document is indexing OR building legal graph
+  const hasBackgroundWork = useMemo(
+    () =>
+      documents.some(
+        (doc) =>
+          doc.status === "processing" ||
+          (doc.status === "ready" &&
+            (doc.graph_status === "processing" ||
+              doc.graph_status === "pending")),
+      ),
     [documents],
-  );
-  const pendingNames = useMemo(
-    () =>
-      documents
-        .filter((item) => pendingIds.includes(item.id))
-        .map((item) => item.file_name),
-    [documents, pendingIds],
-  );
-  const filteredDeletedHistoryList = useMemo(
-    () =>
-      deletedHistoryList.filter((item) =>
-        (item.title || "").toLowerCase().includes(historySearch.toLowerCase()),
-      ),
-    [deletedHistoryList, historySearch],
-  );
-  const legalDocumentByUploadId = useMemo(
-    () => new Map(
-      legalDocuments
-        .filter((item) => item.upload_document_id)
-        .map((item) => [item.upload_document_id as string, item]),
-    ),
-    [legalDocuments],
   );
 
   useEffect(() => {
+    if (!historyId || !hasBackgroundWork) return;
+    let inFlight = false;
+    let attempts = 0;
+    const targetId = historyId;
+
+    const timer = window.setInterval(() => {
+      if (inFlight) return;
+      attempts += 1;
+      if (attempts > 120) {
+        window.clearInterval(timer);
+        return;
+      }
+      inFlight = true;
+      void getHistory(targetId)
+        .then((snapshot) => {
+          setDocuments(snapshot.documents);
+          const stillBusy = snapshot.documents.some(
+            (d) =>
+              d.status === "processing" ||
+              (d.status === "ready" &&
+                (d.graph_status === "processing" ||
+                  d.graph_status === "pending")),
+          );
+          if (!stillBusy) {
+            window.clearInterval(timer);
+            void refreshLegalGraph(targetId);
+          }
+        })
+        .catch((err) => {
+          if (isUnauthorizedError(err)) {
+            window.clearInterval(timer);
+            handleUnauthorized();
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1600);
+
+    return () => window.clearInterval(timer);
+  }, [historyId, hasBackgroundWork, refreshLegalGraph, handleUnauthorized]);
+
+  // Fetch legal graph whenever ready documents or graph readiness changes
+  const graphSignature = useMemo(
+    () =>
+      documents
+        .filter((d) => d.status === "ready")
+        .map((d) => `${d.id}:${d.graph_status}`)
+        .join("|"),
+    [documents],
+  );
+
+  useEffect(() => {
+    if (!historyId || !graphSignature) return;
     let active = true;
-    initializationRef.current ??= restoreOrCreateHistory();
-    initializationRef.current
+    getLegalGraph(historyId)
       .then((snapshot) => {
+        if (active) setLegalGraph(snapshot);
+      })
+      .catch((err) => {
         if (!active) return;
-        setCurrentUser(storedUser());
-        if (!snapshot) {
-          setHistoryId(null);
-          setDocuments([]);
-          setMessages(INITIAL_MESSAGES);
+        if (isUnauthorizedError(err)) {
+          handleUnauthorized();
           return;
         }
-        setHistoryId(snapshot.history_id);
-        setDocuments(snapshot.documents);
-        setMessages(messagesFromSnapshot(snapshot));
-      })
-      .catch((requestError: unknown) => {
-        if (active)
-          setError(
-            requestError instanceof Error
-              ? requestError.message
-              : "Không khởi tạo được phiên làm việc.",
-          );
-      })
-      .finally(() => {
-        if (active) setIsHistoryLoading(false);
+        setLegalGraph(null);
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [historyId, graphSignature, handleUnauthorized]);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, isLoading]);
+  const activeLegalGraph = useMemo(
+    () => (historyId && graphSignature ? legalGraph : null),
+    [historyId, graphSignature, legalGraph],
+  );
 
-  useEffect(() => {
-    if (!historyId || !documents.some((item) => item.status === "processing")) return;
-    const timer = window.setInterval(() => {
-      void getHistory(historyId).then((snapshot) => {
-        setDocuments(snapshot.documents);
-        if (!snapshot.documents.some((item) => item.status === "processing")) {
-          window.clearInterval(timer);
-        }
-      }).catch(() => undefined);
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [historyId, documents]);
+  const readyDocuments = useMemo(
+    () => documents.filter((d) => d.status === "ready"),
+    [documents],
+  );
 
-  useEffect(() => {
-    if (!historyId || !documents.some((item) => item.status === "ready")) {
-      return;
+  const activeDocCount = useMemo(
+    () => documents.filter((d) => d.status !== "failed").length,
+    [documents],
+  );
+
+  const pendingNames = useMemo(
+    () =>
+      documents
+        .filter((d) => pendingIds.includes(d.id))
+        .map((d) => d.file_name),
+    [documents, pendingIds],
+  );
+
+  const legalDocByUploadId = useMemo(
+    () =>
+      new Map(
+        (activeLegalGraph?.documents ?? [])
+          .filter((item) => item.upload_document_id)
+          .map((item) => [item.upload_document_id as string, item]),
+      ),
+    [activeLegalGraph],
+  );
+
+  const graphNodeCount =
+    activeLegalGraph?.pagination?.document_total ??
+    activeLegalGraph?.documents?.length ??
+    0;
+
+  const filteredHistoryList = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    return historyList.filter((item) => {
+      if (historyFilter !== "all" && item.status !== historyFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (item.title || "").toLowerCase().includes(q);
+    });
+  }, [historyList, historySearch, historyFilter]);
+
+  const filteredDeletedList = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return deletedHistoryList;
+    return deletedHistoryList.filter(
+      (item) =>
+        (item.title || "").toLowerCase().includes(q) ||
+        item.user_id.toLowerCase().includes(q),
+    );
+  }, [deletedHistoryList, historySearch]);
+
+  const promptSuggestions = useMemo(() => {
+    if (readyDocuments.length >= 2) {
+      return [MULTI_DOC_PROMPT, ...SINGLE_DOC_PROMPTS.slice(0, 3)];
     }
-    void getLegalGraph(historyId)
-      .then((graph) => setLegalDocuments(graph.documents))
-      .catch(() => setLegalDocuments([]));
-  }, [historyId, documents]);
-  useEffect(() => {
-    if (!textareaRef.current) return;
-    textareaRef.current.style.height = "0px";
-    textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 140)}px`;
-  }, [draft]);
+    return SINGLE_DOC_PROMPTS;
+  }, [readyDocuments.length]);
 
-  async function addFiles(fileList: FileList | null) {
-    if (isUploading || isLoading || isHistoryLoading) return;
+  async function ensureActiveHistory(targetId: string): Promise<void> {
+    if (historyStatus !== "archived") return;
+    const reopened = await reopenHistory(targetId);
+    setHistoryStatus(reopened.status);
+    setHistoryList((prev) =>
+      prev.map((item) =>
+        item.history_id === targetId
+          ? { ...item, status: reopened.status, updated_at: reopened.updated_at }
+          : item,
+      ),
+    );
+  }
+
+  async function handleReopenActive() {
+    if (!historyId) return;
     setError("");
-
-    let activeHistoryId = historyId;
-    if (!activeHistoryId) {
-      try {
-        const created = await createHistory();
-        window.localStorage.setItem(HISTORY_STORAGE_KEY, created.history_id);
-        setHistoryId(created.history_id);
-        activeHistoryId = created.history_id;
-      } catch (requestError) {
-        setError(
-          requestError instanceof Error
-            ? requestError.message
-            : "Không tạo được phiên làm việc.",
-        );
+    try {
+      await ensureActiveHistory(historyId);
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
         return;
       }
+      setError(
+        err instanceof Error ? err.message : "Không thể mở lại phiên tra cứu.",
+      );
     }
+  }
 
+  async function addFiles(fileList: FileList | null) {
+    if (isUploading || isAsking || isHistoryLoading) return;
     const incoming = Array.from(fileList || []);
+    if (!incoming.length) return;
+
+    setError("");
+    setConfirmClearDocs(false);
+
     const known = new Set(
       documents.map((item) => `${item.file_name}-${item.size_bytes}`),
     );
     const accepted: File[] = [];
     const rejected: string[] = [];
-    const activeCount = documents.filter(
-      (item) => item.status !== "failed",
-    ).length;
+
     incoming.forEach((file) => {
-      const signature = fileSignature(file);
-      if (known.has(signature)) {
+      const sig = fileSignature(file);
+      if (known.has(sig)) {
         rejected.push(`${file.name}: đã có trong phiên`);
         return;
       }
       if (!ALLOWED_EXTENSIONS.includes(extensionOf(file.name))) {
-        rejected.push(`${file.name}: định dạng chưa hỗ trợ`);
+        rejected.push(`${file.name}: chỉ hỗ trợ định dạng PDF`);
         return;
       }
       if (file.size > MAX_FILE_SIZE) {
-        rejected.push(`${file.name}: lớn hơn 10 MB`);
+        rejected.push(`${file.name}: vượt quá giới hạn 10 MB`);
         return;
       }
-      if (activeCount + accepted.length >= MAX_FILES) {
-        rejected.push(`Chỉ được dùng tối đa ${MAX_FILES} file trong một phiên`);
+      if (activeDocCount + accepted.length >= MAX_FILES) {
+        rejected.push(`Tối đa ${MAX_FILES} tài liệu trong một phiên`);
         return;
       }
       accepted.push(file);
-      known.add(signature);
+      known.add(sig);
     });
+
     if (!accepted.length) {
       if (rejected.length) setError(rejected.join(" · "));
       return;
     }
-    const oldIds = new Set(documents.map((item) => item.id));
+
+    let activeHistoryId = historyId;
+    try {
+      if (!activeHistoryId) {
+        const created = await createHistory();
+        window.localStorage.setItem(HISTORY_STORAGE_KEY, created.history_id);
+        setHistoryId(created.history_id);
+        setHistoryTitle(created.title || "Cuộc trò chuyện mới");
+        setHistoryStatus(created.status);
+        activeHistoryId = created.history_id;
+        void refreshHistoryListSilently();
+      } else if (historyStatus === "archived") {
+        await ensureActiveHistory(activeHistoryId);
+      }
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error ? err.message : "Không khởi tạo được phiên mới.",
+      );
+      return;
+    }
+
+    const oldIds = new Set(documents.map((d) => d.id));
     setIsUploading(true);
     try {
-      const result = await uploadHistoryDocuments(activeHistoryId!, accepted);
+      const result = await uploadHistoryDocuments(activeHistoryId, accepted);
       setDocuments(result.documents);
       setPendingIds((current) => [
         ...current,
@@ -483,11 +669,14 @@ export default function Home() {
         ...result.errors.map((item) => `${item.file_name}: ${item.message}`),
       ];
       if (allErrors.length) setError(allErrors.join(" · "));
-    } catch (requestError) {
+      setView("chat");
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không thể upload tài liệu.",
+        err instanceof Error ? err.message : "Không thể tải tài liệu lên.",
       );
     } finally {
       setIsUploading(false);
@@ -495,68 +684,366 @@ export default function Home() {
   }
 
   async function removeFile(documentId: string) {
-    if (!historyId || isUploading || isLoading || isHistoryLoading) return;
+    if (!historyId || isUploading || isAsking || isHistoryLoading) return;
     setError("");
     try {
+      if (historyStatus === "archived") {
+        await ensureActiveHistory(historyId);
+      }
       await deleteHistoryDocument(historyId, documentId);
-      setDocuments((current) =>
-        current.filter((item) => item.id !== documentId),
-      );
+      setDocuments((current) => current.filter((d) => d.id !== documentId));
       setPendingIds((current) => current.filter((id) => id !== documentId));
-    } catch (requestError) {
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không thể xóa tài liệu.",
+        err instanceof Error ? err.message : "Không thể xóa tài liệu.",
       );
     }
   }
 
   async function clearAllFiles() {
-    if (!historyId || isUploading || isLoading || isHistoryLoading) return;
+    if (!historyId || isUploading || isAsking || isHistoryLoading) return;
     setError("");
+    setConfirmClearDocs(false);
     try {
+      if (historyStatus === "archived") {
+        await ensureActiveHistory(historyId);
+      }
       await clearHistoryDocuments(historyId);
       setDocuments([]);
+      setLegalGraph(null);
       setPendingIds([]);
-    } catch (requestError) {
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không thể xóa tài liệu.",
+        err instanceof Error ? err.message : "Không thể xóa danh sách tài liệu.",
       );
     }
   }
 
-  async function newChat() {
-    if (isHistoryLoading || isUploading || isLoading) return;
-    setIsHistoryLoading(true);
+  async function handleRebuildGraph(uploadDocumentId: string) {
+    if (!historyId || rebuildingDocId) return;
+    setRebuildingDocId(uploadDocumentId);
     setError("");
     try {
-      if (historyId) {
+      if (historyStatus === "archived") {
+        await ensureActiveHistory(historyId);
+      }
+      await rebuildDocumentGraph(historyId, uploadDocumentId);
+      setDocuments((prev) =>
+        prev.map((d) =>
+          d.id === uploadDocumentId ? { ...d, graph_status: "processing" } : d,
+        ),
+      );
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Không thể dựng lại đồ thị pháp lý.",
+      );
+    } finally {
+      setRebuildingDocId(null);
+    }
+  }
+
+  async function startNewSession() {
+    if (isHistoryLoading || isUploading || isAsking) return;
+    setIsHistoryLoading(true);
+    setError("");
+    setConfirmClearDocs(false);
+    try {
+      if (historyId && (documents.length > 0 || messages.length > 0)) {
         try {
           await archiveHistory(historyId);
         } catch {
-          /* phiên có thể đã hết hạn */
+          /* ignore if already archived/deleted */
         }
       }
       const created = await createHistory();
       window.localStorage.setItem(HISTORY_STORAGE_KEY, created.history_id);
       setHistoryId(created.history_id);
+      setHistoryTitle(created.title || "Cuộc trò chuyện mới");
+      setHistoryStatus(created.status);
       setDocuments([]);
+      setLegalGraph(null);
       setPendingIds([]);
-      setMessages(INITIAL_MESSAGES);
+      setMessages([]);
       setDraft("");
       setSidebarOpen(false);
       setView("chat");
-    } catch (requestError) {
+      void refreshHistoryListSilently();
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
       setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không tạo được phiên mới.",
+        err instanceof Error ? err.message : "Không tạo được phiên tra cứu mới.",
       );
     } finally {
       setIsHistoryLoading(false);
+    }
+  }
+
+  async function openHistoryManager() {
+    setView("history");
+    setSidebarOpen(false);
+    setHistorySearch("");
+    setConfirmDeleteHistoryId(null);
+    setIsHistoryListLoading(true);
+    try {
+      setHistoryList(await listHistories());
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Không tải được danh sách lịch sử.",
+      );
+    } finally {
+      setIsHistoryListLoading(false);
+    }
+  }
+
+  async function openTrashManager() {
+    setView("trash");
+    setSidebarOpen(false);
+    setHistorySearch("");
+    setIsHistoryListLoading(true);
+    try {
+      setDeletedHistoryList(await listDeletedHistories());
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Không tải được thùng rác quản trị.",
+      );
+    } finally {
+      setIsHistoryListLoading(false);
+    }
+  }
+
+  async function openConversation(id: string) {
+    setSidebarOpen(false);
+    if (id === historyId) {
+      setView("chat");
+      return;
+    }
+    setIsHistoryLoading(true);
+    setError("");
+    try {
+      const snapshot = await getHistory(id);
+      window.localStorage.setItem(HISTORY_STORAGE_KEY, snapshot.history_id);
+      setHistoryId(snapshot.history_id);
+      setHistoryTitle(snapshot.title || "Cuộc trò chuyện mới");
+      setHistoryStatus(snapshot.status);
+      setDocuments(snapshot.documents);
+      setMessages(messagesFromSnapshot(snapshot));
+      setPendingIds([]);
+      setView("chat");
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Không mở được cuộc trò chuyện này.",
+      );
+    } finally {
+      setIsHistoryLoading(false);
+    }
+  }
+
+  async function toggleArchiveFromList(item: HistorySummary) {
+    setError("");
+    try {
+      const updated =
+        item.status === "archived"
+          ? await reopenHistory(item.history_id)
+          : await archiveHistory(item.history_id);
+      setHistoryList((prev) =>
+        prev.map((h) =>
+          h.history_id === item.history_id
+            ? { ...h, status: updated.status, updated_at: updated.updated_at }
+            : h,
+        ),
+      );
+      if (item.history_id === historyId) {
+        setHistoryStatus(updated.status);
+      }
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Không cập nhật được trạng thái lưu trữ.",
+      );
+    }
+  }
+
+  async function deleteConversation(id: string) {
+    setError("");
+    setConfirmDeleteHistoryId(null);
+    try {
+      await closeHistory(id);
+      setHistoryList((prev) => prev.filter((item) => item.history_id !== id));
+      if (id === historyId) {
+        window.localStorage.removeItem(HISTORY_STORAGE_KEY);
+        setHistoryId(null);
+        setHistoryTitle("Phiên tra cứu pháp luật mới");
+        setHistoryStatus("active");
+        setDocuments([]);
+        setLegalGraph(null);
+        setPendingIds([]);
+        setMessages([]);
+      }
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error ? err.message : "Không thể xóa cuộc trò chuyện.",
+      );
+    }
+  }
+
+  async function restoreFromTrash(id: string) {
+    setError("");
+    try {
+      await restoreDeletedHistory(id);
+      setDeletedHistoryList((prev) =>
+        prev.filter((item) => item.history_id !== id),
+      );
+      void refreshHistoryListSilently();
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Không thể khôi phục cuộc trò chuyện.",
+      );
+    }
+  }
+
+  async function submitQuestion(overrideQuestion?: string) {
+    const question = (overrideQuestion ?? draft).trim();
+    if (!question || isAsking || isUploading || isHistoryLoading) return;
+
+    if (!readyDocuments.length) {
+      const hasProcessing = documents.some((d) => d.status === "processing");
+      setError(
+        hasProcessing
+          ? "Tài liệu đang được lập chỉ mục. Vui lòng chờ hoàn tất rồi đặt câu hỏi."
+          : "Vui lòng tải lên ít nhất một văn bản PDF và chờ lập chỉ mục xong trước khi đặt câu hỏi.",
+      );
+      return;
+    }
+
+    if (!historyId) {
+      setError("Chưa có phiên làm việc hợp lệ. Hãy tải tài liệu lên trước.");
+      return;
+    }
+
+    const activeHistoryId = historyId;
+    const isFirstExchange = messages.length === 0;
+
+    setError("");
+    if (!overrideQuestion) {
+      setDraft("");
+    }
+
+    const userMsg: ChatMessage = {
+      id: makeId(),
+      role: "user",
+      content: question,
+      createdAt: new Date().toISOString(),
+      attachments: pendingNames.length ? [...pendingNames] : undefined,
+    };
+    setMessages((prev) => [...prev, userMsg]);
+    setPendingIds([]);
+    setIsAsking(true);
+
+    try {
+      if (historyStatus === "archived") {
+        await ensureActiveHistory(activeHistoryId);
+      }
+
+      const result = await askHistoryQuestion(
+        activeHistoryId,
+        question,
+        topK,
+        debugTrace,
+      );
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeId(),
+          role: "assistant",
+          content: result.answer,
+          createdAt: new Date().toISOString(),
+          sources: result.sources,
+          trace: result.trace ?? null,
+        },
+      ]);
+
+      if (isFirstExchange) {
+        void getHistory(activeHistoryId)
+          .then((snap) => {
+            if (snap.title) setHistoryTitle(snap.title);
+            void refreshHistoryListSilently();
+          })
+          .catch(() => undefined);
+      } else {
+        void refreshHistoryListSilently();
+      }
+    } catch (err) {
+      if (isUnauthorizedError(err)) {
+        handleUnauthorized();
+        return;
+      }
+      const errText =
+        err instanceof Error ? err.message : "Không thể nhận phản hồi từ máy chủ.";
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: makeId(),
+          role: "assistant",
+          content: `Không thể xử lý câu hỏi: ${errText}`,
+          createdAt: new Date().toISOString(),
+          error: true,
+          retryQuestion: question,
+        },
+      ]);
+    } finally {
+      setIsAsking(false);
+      requestAnimationFrame(() => textareaRef.current?.focus());
     }
   }
 
@@ -566,698 +1053,1396 @@ export default function Home() {
     try {
       await logout();
     } catch {
-      /* backend logout có thể lỗi, vẫn tiếp tục đăng xuất phía client */
+      /* proceed with client sign-out */
     } finally {
-      window.localStorage.removeItem("slaw.user");
-      window.localStorage.removeItem(HISTORY_STORAGE_KEY);
+      clearStoredSession();
       setIsLoggingOut(false);
-      setShowLogout(false);
       router.push("/");
     }
   }
 
-  async function openHistoryList() {
-    setView("history");
-    setHistorySearch("");
-    setIsHistoryListLoading(true);
-    try {
-      setHistoryList(await listHistories());
-    } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không tải được danh sách lịch sử.",
-      );
-    } finally {
-      setIsHistoryListLoading(false);
-    }
-  }
-
-  async function openDeletedHistoryList() {
-    setView("trash");
-    setHistorySearch("");
-    setIsHistoryListLoading(true);
-    try {
-      setDeletedHistoryList(await listDeletedHistories());
-    } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không tải được danh sách lịch sử đã xóa.",
-      );
-    } finally {
-      setIsHistoryListLoading(false);
-    }
-  }
-
-  async function deleteHistoryFromList(id: string) {
-    if (!window.confirm("Bạn có muốn xóa cuộc trò chuyện này?")) {
-      return;
-    }
-    setError("");
-    try {
-      await closeHistory(id);
-      setHistoryList((current) => current.filter((item) => item.history_id !== id));
-      if (id === historyId) {
-        window.localStorage.removeItem(HISTORY_STORAGE_KEY);
-        setHistoryId(null);
-        setDocuments([]);
-        setLegalDocuments([]);
-        setPendingIds([]);
-        setMessages(INITIAL_MESSAGES);
-      }
-    } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không thể xóa cuộc trò chuyện.",
-      );
-    }
-  }
-
-  async function restoreHistoryFromTrash(id: string) {
-    setError("");
-    try {
-      await restoreDeletedHistory(id);
-      setDeletedHistoryList((current) =>
-        current.filter((item) => item.history_id !== id),
-      );
-    } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không thể khôi phục cuộc trò chuyện.",
-      );
-    }
-  }
-
-  async function openHistoryFromList(id: string) {
-    if (id === historyId) {
-      setView("chat");
-      return;
-    }
-    setIsHistoryLoading(true);
-    try {
-      const snapshot = await getHistory(id);
-      window.localStorage.setItem(HISTORY_STORAGE_KEY, snapshot.history_id);
-      setHistoryId(snapshot.history_id);
-      setDocuments(snapshot.documents);
-      setMessages(messagesFromSnapshot(snapshot));
-      setPendingIds([]);
-      setView("chat");
-    } catch (requestError) {
-      setError(
-        requestError instanceof Error
-          ? requestError.message
-          : "Không mở được cuộc trò chuyện này.",
-      );
-    } finally {
-      setIsHistoryLoading(false);
-    }
-  }
-
-  async function sendMessage() {
-    const question = draft.trim();
-    if (!question || isLoading || isUploading || isHistoryLoading) return;
-
-    let activeHistoryId = historyId;
-    if (!activeHistoryId) {
-      try {
-        const created = await createHistory(question);
-        window.localStorage.setItem(HISTORY_STORAGE_KEY, created.history_id);
-        setHistoryId(created.history_id);
-        activeHistoryId = created.history_id;
-      } catch (requestError) {
-        const text =
-          requestError instanceof Error
-            ? requestError.message
-            : "Không tạo được phiên làm việc";
-        setError(text);
-        return;
-      }
-    }
-
-    if (!readyDocuments.length) {
-      setError("Bạn cần ít nhất một tài liệu đã lập chỉ mục thành công.");
-      inputRef.current?.click();
-      return;
-    }
-    setMessages((current) => [
-      ...current,
-      {
-        id: makeId(),
-        role: "user",
-        content: question,
-        attachments: pendingNames,
-      },
-    ]);
-    setDraft("");
-    setError("");
-    setPendingIds([]);
-    setIsLoading(true);
-    try {
-      const result = await askHistoryQuestion(activeHistoryId!, question, 5);
-      const sources: MessageSource[] = result.sources.map((source) => ({
-        fileName: source.file_name,
-        locator: [
-          source.page_number === source.page_end_number
-            ? `Trang ${source.page_number}`
-            : `Trang ${source.page_number}-${source.page_end_number}`,
-          source.dieu,
-          `score=${source.score.toFixed(3)}`,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-        excerpt: source.excerpt,
-      }));
-      setMessages((current) => [
-        ...current,
-        { id: makeId(), role: "assistant", content: result.answer, sources },
-      ]);
-    } catch (requestError) {
-      const text =
-        requestError instanceof Error
-          ? requestError.message
-          : "Không thể nhận phản hồi";
-      setMessages((current) => [
-        ...current,
-        {
-          id: makeId(),
-          role: "assistant",
-          content: `Không thể nhận phản hồi: ${text}`,
-          error: true,
-        },
-      ]);
-    } finally {
-      setIsLoading(false);
-      requestAnimationFrame(() => textareaRef.current?.focus());
-    }
-  }
-
-  function onComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+  function handleComposerKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      void sendMessage();
+      void submitQuestion();
     }
   }
-  const statusText = isHistoryLoading
-    ? "Đang tạo phiên"
-    : isUploading
-      ? "Đang indexing"
-      : "Grounded";
+
+  function jumpToSource(messageId: string, sourceIndex: number) {
+    const key = `${messageId}-src-${sourceIndex}`;
+    const element = document.getElementById(key) as HTMLDetailsElement | null;
+    if (element) {
+      element.open = true;
+      element.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+    setHighlightedSourceKey(key);
+    window.setTimeout(() => {
+      setHighlightedSourceKey((curr) => (curr === key ? null : curr));
+    }, 2400);
+  }
+
+  async function copyAnswer(messageId: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMessageId(messageId);
+      window.setTimeout(() => {
+        setCopiedMessageId((curr) => (curr === messageId ? null : curr));
+      }, 2000);
+    } catch {
+      /* clipboard permission denied */
+    }
+  }
+
+  const systemStatus = isHistoryLoading
+    ? { label: "Đang tải phiên…", tone: styles.statusNeutral }
+    : isUploading || hasBackgroundWork
+      ? { label: "Đang lập chỉ mục", tone: styles.statusBusy }
+      : readyDocuments.length > 0
+        ? { label: "Đối chứng nguồn", tone: styles.statusReady }
+        : { label: "Chờ tải văn bản", tone: styles.statusNeutral };
 
   return (
-    <main className={styles.page}>
-      <section
-        className={styles.shell}
-        onDragEnter={(event) => {
-          event.preventDefault();
+    <main className={styles.outerPage}>
+    <div
+      className={styles.workspace}
+      onDragEnter={(event) => {
+        event.preventDefault();
+        if (event.dataTransfer.types.includes("Files")) {
           setIsDragging(true);
-        }}
-        onDragOver={(event) => event.preventDefault()}
-        onDragLeave={(event) => {
-          const target = event.relatedTarget;
-          if (
-            !target ||
-            !(target instanceof Node) ||
-            !event.currentTarget.contains(target)
-          )
-            setIsDragging(false);
-        }}
-        onDrop={(event) => {
-          event.preventDefault();
+        }
+      }}
+      onDragOver={(event) => event.preventDefault()}
+      onDragLeave={(event) => {
+        const nextTarget = event.relatedTarget;
+        if (
+          !nextTarget ||
+          !(nextTarget instanceof Node) ||
+          !event.currentTarget.contains(nextTarget)
+        ) {
           setIsDragging(false);
+        }
+      }}
+      onDrop={(event) => {
+        event.preventDefault();
+        setIsDragging(false);
+        if (event.dataTransfer.files?.length) {
           void addFiles(event.dataTransfer.files);
-        }}
+        }
+      }}
+    >
+      {/* ==================== SIDEBAR ==================== */}
+      <aside
+        className={`${styles.sidebar} ${sidebarOpen ? styles.sidebarOpen : ""}`}
+        aria-label="Thanh điều hướng và tài liệu phiên"
       >
-        <aside
-          className={`${styles.sidebar} ${sidebarOpen ? styles.sidebarOpen : ""}`}
-        >
-          <div className={styles.sidebarHeader}>
-            <div className={styles.brandLine}>
-              <span className={styles.logo}>SLAW</span>
-              <button
-                className={styles.mobileClose}
-                type="button"
-                aria-label="Đóng menu"
-                onClick={() => setSidebarOpen(false)}
-              >
-                <Icon name="close" />
-              </button>
-            </div>
-            <div className={styles.primaryActions}>
-              <button
-                className={styles.newChat}
-                type="button"
-                onClick={() => void newChat()}
-                disabled={isHistoryLoading || isUploading || isLoading}
-              >
-                <Icon name="plus" size={17} strokeWidth={2.2} />
-                <span>New chat</span>
-              </button>
-              <button
-                className={styles.historyToggle}
-                type="button"
-                onClick={() => void openHistoryList()}
-                disabled={isHistoryLoading || isUploading || isLoading}
-              >
-                <Icon name = "history" size = {17}/>
-                <span>History</span>
-              </button>
-              {currentUser?.role === "admin" && (
-                <button
-                  className={styles.historyToggle}
-                  type="button"
-                  onClick={() => void openDeletedHistoryList()}
-                  disabled={isHistoryLoading || isUploading || isLoading}
-                >
-                  <Icon name="trash" size={17} />
-                  <span>Thùng rác</span>
-                </button>
-              )}
-            </div>
-          </div>
-          <div className={styles.fileSection}>
-            <div className={styles.sectionTitle}>
-              <span>File</span>
-              {documents.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void clearAllFiles()}
-                  disabled={isHistoryLoading || isUploading || isLoading}
-                >
-                  Clear All
-                </button>
-              )}
+        <div className={styles.sidebarTop}>
+          <div className={styles.brandBar}>
+            <div className={styles.brandGroup}>
+              <SlawEmblem size={34} />
+              <div className={styles.brandText}>
+                <span className={styles.brandName}>SLaw</span>
+                <span className={styles.brandTag}>
+                  Hỏi đáp pháp luật Việt Nam
+                </span>
+              </div>
             </div>
             <button
-              className={styles.uploadButton}
               type="button"
-              onClick={() => inputRef.current?.click()}
-              disabled={isUploading || isLoading || isHistoryLoading}
+              className={styles.mobileCloseBtn}
+              aria-label="Đóng thanh điều hướng"
+              onClick={() => setSidebarOpen(false)}
             >
-              <span>
-                <Icon name="upload" size={19} />
-              </span>
-              <strong>
-                {isUploading ? "Đang xử lý tài liệu…" : "Thêm tài liệu"}
-              </strong>
-              <small>PDF</small>
+              <Icon name="close" size={17} />
             </button>
-            <div className={styles.fileList}>
-              {documents.map((document) => (
-                <div className={styles.fileItem} key={document.id}>
-                  <span className={styles.fileType}>
-                    <Icon
-                      name={document.status === "failed" ? "alert" : "file"}
-                      size={17}
-                    />
-                  </span>
-                  <span className={styles.fileInfo}>
-                    <strong title={document.file_name}>
-                      {document.file_name}
-                    </strong>
-                    <small title={document.error_message || undefined}>
-                      {formatFileSize(document.size_bytes)} ·{" "}
-                      {documentStatus(document)}
-                    </small>
-                    {legalDocumentByUploadId.get(document.id) && (
-                      <small>
-                        {legalDocumentByUploadId.get(document.id)?.document_number || "Chưa rõ số hiệu"}
-                        {legalDocumentByUploadId.get(document.id)?.primary_linh_vuc_code
-                          ? ` · Lĩnh vực ${legalDocumentByUploadId.get(document.id)?.primary_linh_vuc_code}`
-                          : ""}
-                      </small>
-                    )}
-                  </span>
-                  <button
-                    type="button"
-                    aria-label={`Xóa ${document.file_name}`}
-                    onClick={() => void removeFile(document.id)}
-                    disabled={isHistoryLoading || isUploading || isLoading}
-                  >
-                    <Icon name="trash" size={15} />
-                  </button>
-                </div>
-              ))}
-              {!documents.length && (
-                <p className={styles.emptyFileText}>Chưa có tài liệu nào.</p>
-              )}
-            </div>
           </div>
-          <div className={styles.profileWrap}>
+
+          <button
+            type="button"
+            className={styles.newSessionBtn}
+            onClick={() => void startNewSession()}
+            disabled={isHistoryLoading || isUploading || isAsking}
+          >
+            <Icon name="plus" size={16} strokeWidth={2.2} />
+            <span>Phiên tra cứu mới</span>
+          </button>
+
+          <nav className={styles.navList} aria-label="Chế độ xem">
             <button
-              type = "button"
-              className = {styles.profile}
-              onClick = {() => setShowLogout((value) => !value)}
-              aria-expanded = {showLogout}
-              >
-                <span className={styles.profileIcon}>
-                  <Icon name="user" size={19} />
-                </span>
-                <span>
-                  <strong>
-                    {currentUser
-                      ? formatDisplayName(currentUser.full_name)
-                      : "Phiên cục bộ"}
-                  </strong>
-                  <small>
-                    {historyId ? `Phiên ${historyId.slice(0, 8)}` : "Đang kết nối"}
-                  </small>
-                </span>
+              type="button"
+              className={`${styles.navBtn} ${view === "chat" ? styles.navBtnActive : ""}`}
+              aria-current={view === "chat" ? "page" : undefined}
+              onClick={() => {
+                setView("chat");
+                setSidebarOpen(false);
+              }}
+            >
+              <span className={styles.navBtnLabel}>
+                <Icon name="message" size={16} />
+                <span>Không gian hỏi đáp</span>
+              </span>
+              {messages.length > 0 && (
+                <span className={styles.navCount}>{messages.length}</span>
+              )}
             </button>
-            {showLogout && (
+
+            <button
+              type="button"
+              className={`${styles.navBtn} ${view === "history" ? styles.navBtnActive : ""}`}
+              aria-current={view === "history" ? "page" : undefined}
+              onClick={() => void openHistoryManager()}
+              disabled={isHistoryLoading || isUploading || isAsking}
+            >
+              <span className={styles.navBtnLabel}>
+                <Icon name="history" size={16} />
+                <span>Lịch sử tra cứu</span>
+              </span>
+              {historyList.length > 0 && (
+                <span className={styles.navCount}>{historyList.length}</span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className={`${styles.navBtn} ${graphOpen ? styles.navBtnActive : ""}`}
+              aria-pressed={graphOpen}
+              onClick={() => {
+                setView("chat");
+                setGraphOpen((prev) => !prev);
+                setSidebarOpen(false);
+              }}
+            >
+              <span className={styles.navBtnLabel}>
+                <Icon name="graph" size={16} />
+                <span>Đồ thị pháp lý</span>
+              </span>
+              {graphNodeCount > 0 && (
+                <span className={styles.navCount}>{graphNodeCount}</span>
+              )}
+            </button>
+
+            {currentUser?.role === "admin" && (
               <button
-                type = "button"
-                className={styles.logoutButton}
-                onClick={() => void handleLogout()}
-                disabled = {isLoggingOut}
+                type="button"
+                className={`${styles.navBtn} ${view === "trash" ? styles.navBtnActive : ""}`}
+                aria-current={view === "trash" ? "page" : undefined}
+                onClick={() => void openTrashManager()}
+                disabled={isHistoryLoading || isUploading || isAsking}
               >
-                {isLoggingOut ? "Đang đăng xuất...": "Đăng xuất"}
+                <span className={styles.navBtnLabel}>
+                  <Icon name="trash" size={16} />
+                  <span>Thùng rác (Admin)</span>
+                </span>
               </button>
             )}
-          </div>
-        </aside>
-        {sidebarOpen && (
-          <button
-            className={styles.backdrop}
-            type="button"
-            aria-label="Đóng menu"
-            onClick={() => setSidebarOpen(false)}
-          />
-        )}
+          </nav>
+        </div>
 
-        
-        {view === "history" || view === "trash" ? (
-          <section className={styles.chatArea}>
-            <header className={styles.chatHeader}>
-              <button
-                className={styles.menuButton}
-                type="button"
-                aria-label="Mở menu"
-                onClick={() => setSidebarOpen(true)}
-              >
-                <Icon name="menu" />
-              </button>
-              <div className={styles.chatTitle}>
-                <h1>{view === "trash" ? "Lịch sử đã xóa" : "Chats"}</h1>
+        <div className={styles.sidebarScroll}>
+          {/* Recent Conversations Quick Switcher */}
+          {historyList.length > 0 && (
+            <section className={styles.sidebarBlock}>
+              <div className={styles.blockHeader}>
+                <span className={styles.blockTitle}>Phiên gần đây</span>
+                <button
+                  type="button"
+                  className={styles.textActionBtn}
+                  onClick={() => void openHistoryManager()}
+                >
+                  Tất cả
+                </button>
               </div>
-            </header>
-            <div className={styles.historyListWrap}>
-              <div className={styles.historyListToolbar}>
-                <Icon name="search" size={18} />
-                <input
-                  type="text"
-                  placeholder="Tìm kiếm cuộc trò chuyện…"
-                  value={historySearch}
-                  onChange={(event) => setHistorySearch(event.target.value)}
-                />
+              <div className={styles.recentList}>
+                {historyList.slice(0, 4).map((item) => (
+                  <button
+                    key={item.history_id}
+                    type="button"
+                    className={`${styles.recentItem} ${
+                      item.history_id === historyId
+                        ? styles.recentItemActive
+                        : ""
+                    }`}
+                    onClick={() => void openConversation(item.history_id)}
+                    title={item.title || "Cuộc trò chuyện mới"}
+                  >
+                    <Icon name="message" size={14} />
+                    <span className={styles.recentItemTitle}>
+                      {item.title || "Cuộc trò chuyện mới"}
+                    </span>
+                    {item.status === "archived" && (
+                      <span className={styles.archivedTag}>Lưu trữ</span>
+                    )}
+                  </button>
+                ))}
               </div>
-              <table className={styles.historyTable}>
-                <thead>
-                  <tr>
-                    <th>Title</th>
-                    <th>{view === "trash" ? "Đã xóa lúc" : "Updated at"}</th>
-                    {view === "trash" && <th>User</th>}
-                    <th aria-label="Thao tác" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {isHistoryListLoading && (
-                    <tr>
-                      <td colSpan={view === "trash" ? 4 : 3}>Đang tải…</td>
-                    </tr>
-                  )}
-                  {!isHistoryListLoading &&
-                    (view === "trash"
-                      ? filteredDeletedHistoryList.length === 0
-                      : filteredHistoryList.length === 0) && (
-                    <tr>
-                      <td colSpan={view === "trash" ? 4 : 3}>
-                        {view === "trash"
-                          ? "Thùng rác đang trống."
-                          : "Chưa có cuộc trò chuyện nào."}
-                      </td>
-                    </tr>
-                  )}
-                  {view === "history" && filteredHistoryList.map((item) => (
-                    <tr
-                      key={item.history_id}
-                      className={
-                        item.history_id === historyId ? styles.historyRowActive : ""
-                      }
-                      onClick={() => void openHistoryFromList(item.history_id)}
+            </section>
+          )}
+
+          {/* Session Documents Section */}
+          <section className={styles.sidebarBlock}>
+            <div className={styles.blockHeader}>
+              <span className={styles.blockTitle}>
+                Văn bản phiên ({activeDocCount}/{MAX_FILES})
+              </span>
+              {documents.length > 0 &&
+                (confirmClearDocs ? (
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <button
+                      type="button"
+                      className={styles.dangerConfirmBtn}
+                      onClick={() => void clearAllFiles()}
                     >
-                      <td>{item.title || "Cuộc trò chuyện mới"}</td>
-                      <td>{formatUpdatedAt(item.updated_at)}</td>
-                      <td className={styles.historyActionCell}>
-                        <button
-                          type="button"
-                          className={styles.historyActionButton}
-                          aria-label={`Xóa ${item.title}`}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void deleteHistoryFromList(item.history_id);
-                          }}
-                        >
-                          <Icon name="trash" size={15} />
-                          Xóa
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                  {view === "trash" && filteredDeletedHistoryList.map((item) => (
-                    <tr key={item.history_id}>
-                      <td>{item.title || "Cuộc trò chuyện mới"}</td>
-                      <td>{formatUpdatedAt(item.deleted_at)}</td>
-                      <td title={item.user_id}>{item.user_id.slice(0, 8)}…</td>
-                      <td className={styles.historyActionCell}>
-                        <button
-                          type="button"
-                          className={styles.restoreButton}
-                          onClick={() => void restoreHistoryFromTrash(item.history_id)}
-                        >
-                          Khôi phục
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                      Xóa hết
+                    </button>
+                    <button
+                      type="button"
+                      className={styles.textActionBtn}
+                      onClick={() => setConfirmClearDocs(false)}
+                    >
+                      Hủy
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className={styles.textActionBtn}
+                    onClick={() => setConfirmClearDocs(true)}
+                    disabled={isHistoryLoading || isUploading || isAsking}
+                  >
+                    Xóa tất cả
+                  </button>
+                ))}
+            </div>
+
+            <div
+              className={styles.capacityBar}
+              aria-label={`Đã dùng ${activeDocCount} trên ${MAX_FILES} tài liệu`}
+            >
+              {Array.from({ length: MAX_FILES }).map((_, index) => (
+                <span
+                  key={index}
+                  className={`${styles.capacitySegment} ${
+                    index < activeDocCount ? styles.capacityFilled : ""
+                  }`}
+                />
+              ))}
+            </div>
+
+            <button
+              type="button"
+              className={styles.uploadTrigger}
+              onClick={() => fileInputRef.current?.click()}
+              disabled={
+                isUploading ||
+                isAsking ||
+                isHistoryLoading ||
+                activeDocCount >= MAX_FILES
+              }
+            >
+              <span className={styles.uploadIconBox}>
+                <Icon name="upload" size={18} />
+              </span>
+              <span className={styles.uploadCopy}>
+                <strong>
+                  {isUploading
+                    ? "Đang tải & lập chỉ mục…"
+                    : activeDocCount >= MAX_FILES
+                      ? "Đã đạt tối đa 5 văn bản"
+                      : "Tải lên văn bản PDF"}
+                </strong>
+                <small>PDF có lớp văn bản · ≤ 10 MB/tệp</small>
+              </span>
+            </button>
+
+            <div className={styles.docList}>
+              {documents.map((doc) => {
+                const legalMeta = legalDocByUploadId.get(doc.id);
+                const isFailed = doc.status === "failed";
+                const isBusy =
+                  doc.status === "processing" ||
+                  doc.graph_status === "processing" ||
+                  doc.graph_status === "pending";
+
+                return (
+                  <div
+                    key={doc.id}
+                    className={`${styles.docItem} ${
+                      isFailed ? styles.docItemFailed : ""
+                    }`}
+                  >
+                    <span
+                      className={`${styles.docTypeBadge} ${
+                        isFailed
+                          ? styles.docTypeBadgeError
+                          : doc.status === "ready"
+                            ? styles.docTypeBadgeReady
+                            : ""
+                      }`}
+                    >
+                      <Icon
+                        name={
+                          isFailed
+                            ? "fileAlert"
+                            : doc.status === "ready"
+                              ? "fileCheck"
+                              : "file"
+                        }
+                        size={16}
+                      />
+                    </span>
+
+                    <div className={styles.docBody}>
+                      <strong className={styles.docName} title={doc.file_name}>
+                        {doc.file_name}
+                      </strong>
+                      <div className={styles.docMetaLine}>
+                        <span
+                          className={`${styles.statusDot} ${
+                            isFailed
+                              ? styles.statusDotError
+                              : isBusy
+                                ? styles.statusDotPulse
+                                : ""
+                          }`}
+                        />
+                        <span>
+                          {formatFileSize(doc.size_bytes)} ·{" "}
+                          {describeDocumentStatus(doc)}
+                        </span>
+                      </div>
+
+                      {legalMeta && (
+                        <div className={styles.docTags}>
+                          {legalMeta.document_type && (
+                            <span className={styles.docTagPill}>
+                              {legalMeta.document_type}
+                            </span>
+                          )}
+                          {legalMeta.document_number && (
+                            <span className={styles.docTagPill}>
+                              {legalMeta.document_number}
+                            </span>
+                          )}
+                          {legalMeta.primary_linh_vuc_code && (
+                            <span className={styles.docTagPill}>
+                              {legalMeta.primary_linh_vuc_code}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {doc.error_message && (
+                        <p className={styles.docErrorText}>
+                          {doc.error_message}
+                        </p>
+                      )}
+
+                      {!doc.error_message &&
+                        doc.graph_status === "failed" &&
+                        doc.graph_error && (
+                          <p className={styles.docErrorText}>
+                            Đồ thị: {doc.graph_error}{" "}
+                            <button
+                              type="button"
+                              className={styles.textActionBtn}
+                              onClick={() => void handleRebuildGraph(doc.id)}
+                            >
+                              Thử lại
+                            </button>
+                          </p>
+                        )}
+                    </div>
+
+                    <button
+                      type="button"
+                      className={styles.docDeleteBtn}
+                      aria-label={`Xóa tài liệu ${doc.file_name}`}
+                      title={`Xóa ${doc.file_name}`}
+                      onClick={() => void removeFile(doc.id)}
+                      disabled={isHistoryLoading || isUploading || isAsking}
+                    >
+                      <Icon name="trash" size={15} />
+                    </button>
+                  </div>
+                );
+              })}
+
+              {documents.length === 0 && (
+                <p className={styles.emptyDocsNote}>
+                  Chưa có văn bản trong phiên này. Kéo thả tệp PDF vào cửa sổ
+                  hoặc bấm nút phía trên để tải lên.
+                </p>
+              )}
             </div>
           </section>
-        ) : (
-          <section className={styles.chatArea}>
-            <header className={styles.chatHeader}>
+        </div>
+
+        {/* Account Footer */}
+        <div className={styles.sidebarFooter}>
+          <div className={styles.accountCard}>
+            <div className={styles.accountIdentity}>
+              <span className={styles.accountAvatar}>
+                {currentUser ? userInitials(currentUser.full_name) : "SL"}
+              </span>
+              <div className={styles.accountDetails}>
+                <strong className={styles.accountName}>
+                  {currentUser ? currentUser.full_name : "Người dùng SLAW"}
+                </strong>
+                <span className={styles.accountMeta}>
+                  {currentUser?.role === "admin"
+                    ? "Quản trị viên"
+                    : currentUser?.email || "Phiên đã xác thực"}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className={styles.logoutIconBtn}
+              onClick={() => void handleLogout()}
+              disabled={isLoggingOut}
+              aria-label="Đăng xuất tài khoản"
+              title="Đăng xuất"
+            >
+              <Icon name="logout" size={16} />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {sidebarOpen && (
+        <button
+          type="button"
+          className={styles.backdrop}
+          aria-label="Đóng thanh điều hướng"
+          onClick={() => setSidebarOpen(false)}
+        />
+      )}
+
+      {/* ==================== MAIN STAGE ==================== */}
+      <div className={styles.mainStage}>
+        <main className={styles.centerColumn}>
+          {/* Top Header */}
+          <header className={styles.topHeader}>
+            <div className={styles.headerLeft}>
               <button
-                className={styles.menuButton}
                 type="button"
-                aria-label="Mở menu"
+                className={styles.mobileMenuBtn}
+                aria-label="Mở thanh điều hướng"
                 onClick={() => setSidebarOpen(true)}
               >
-                <Icon name="menu" />
+                <Icon name="menu" size={18} />
               </button>
-              <div className={styles.chatTitle}>
-                <h1>Hỏi đáp tài liệu cá nhân</h1>
-                <p>
-                  {documents.length
-                    ? `${readyDocuments.length}/${documents.length} tài liệu sẵn sàng`
-                    : "Tải tài liệu để bắt đầu"}
+
+              <div className={styles.titleWrap}>
+                <div className={styles.titleLine}>
+                  <h1>
+                    {view === "history"
+                      ? "Lịch sử các phiên tra cứu"
+                      : view === "trash"
+                        ? "Thùng rác hệ thống (Quản trị viên)"
+                        : historyTitle}
+                  </h1>
+                  {view === "chat" && historyStatus === "archived" && (
+                    <span className={styles.archivedTag}>Đã lưu trữ</span>
+                  )}
+                </div>
+                <p className={styles.subtitleLine}>
+                  {view === "history"
+                    ? "Tìm kiếm, mở lại, lưu trữ hoặc dọn dẹp các cuộc trò chuyện trước đây"
+                    : view === "trash"
+                      ? "Xem và khôi phục các cuộc trò chuyện đã xóa mềm của người dùng"
+                      : documents.length > 0
+                        ? `${readyDocuments.length}/${documents.length} văn bản sẵn sàng · Top-${topK} đoạn đối chiếu`
+                        : "Tải văn bản PDF có lớp văn bản để bắt đầu tra cứu"}
                 </p>
               </div>
-              <span className={styles.statusBadge}>
-                <Icon name="check" size={15} />
-                {statusText}
-              </span>
-            </header>
-            <div className={styles.messageScroller}>
-              <div className={styles.messageList}>
-                {messages.map((message) => {
-                  const isUser = message.role === "user";
-                  const attachments = message.attachments ?? [];
-                  const sources = message.sources ?? [];
-                  return (
-                    <article
-                      className={`${styles.messageRow} ${isUser ? styles.userRow : styles.assistantRow}`}
-                      key={message.id}
+            </div>
+
+            <div className={styles.headerRight}>
+              {view !== "chat" ? (
+                <button
+                  type="button"
+                  className={styles.toolbarBtn}
+                  onClick={() => setView("chat")}
+                >
+                  <Icon name="arrowLeft" size={15} />
+                  <span>Quay lại hỏi đáp</span>
+                </button>
+              ) : (
+                <>
+                  <span className={`${styles.statusPill} ${systemStatus.tone}`}>
+                    <Icon name="shieldCheck" size={14} />
+                    <span>{systemStatus.label}</span>
+                  </span>
+
+                  <div className={styles.popoverAnchor} ref={settingsRef}>
+                    <button
+                      type="button"
+                      className={`${styles.toolbarBtn} ${
+                        settingsOpen ? styles.toolbarBtnActive : ""
+                      }`}
+                      aria-expanded={settingsOpen}
+                      aria-label="Cấu hình truy hồi RAG"
+                      title="Cấu hình truy hồi RAG"
+                      onClick={() => setSettingsOpen((v) => !v)}
                     >
-                      {!isUser && (
-                        <span className={`${styles.avatar} ${styles.botAvatar}`}>
-                          <Icon name="bot" size={18} />
-                        </span>
-                      )}
-                      <div
-                        className={`${styles.bubble} ${isUser ? styles.userBubble : styles.assistantBubble}`}
-                      >
-                        {attachments.length > 0 && (
-                          <div className={styles.attachmentsInMessage}>
-                            {attachments.map((name) => (
-                              <span key={name}>
-                                <Icon name="file" size={14} />
-                                {name}
-                              </span>
+                      <Icon name="sliders" size={15} />
+                      <span>Truy hồi</span>
+                    </button>
+
+                    {settingsOpen && (
+                      <div className={styles.settingsPopover} role="dialog">
+                        <div className={styles.settingGroup}>
+                          <span className={styles.settingLabel}>
+                            Số đoạn trích đối chiếu (Top-K)
+                          </span>
+                          <span className={styles.settingHint}>
+                            Tăng số đoạn giúp câu hỏi tổng hợp/so sánh bao phủ
+                            nhiều Điều khoản hơn.
+                          </span>
+                          <div className={styles.topKGrid}>
+                            {[5, 8, 12, 16].map((val) => (
+                              <button
+                                key={val}
+                                type="button"
+                                className={`${styles.topKOption} ${
+                                  topK === val ? styles.topKOptionActive : ""
+                                }`}
+                                onClick={() => setTopK(val)}
+                              >
+                                {val}
+                              </button>
                             ))}
                           </div>
-                        )}
-                        <p className={message.error ? styles.errorAnswer : ""}>
-                          {message.content}
-                        </p>
-                        {!isUser && sources.length > 0 && (
-                          <div className={styles.sources}>
-                            <div className={styles.sourcesHeading}>
-                              <Icon name="sparkle" size={15} />
-                              Nguồn tham khảo
+                        </div>
+
+                        <label className={styles.toggleSwitchRow}>
+                          <div>
+                            <div className={styles.settingLabel}>
+                              Chi tiết kiểm chứng RAG
                             </div>
-                            <div className={styles.sourceList}>
-                              {sources.map((source, index) => (
-                                <details
-                                  className={styles.sourceCard}
-                                  key={`${source.fileName}-${index}`}
-                                >
-                                  <summary>
-                                    <span>{index + 1}</span>
-                                    <strong>{source.fileName}</strong>
-                                    <small>{source.locator}</small>
-                                  </summary>
-                                  <p>{source.excerpt}</p>
-                                </details>
-                              ))}
+                            <div className={styles.settingHint}>
+                              Hiển thị nhánh định tuyến, độ phủ trích dẫn và
+                              thời gian xử lý.
                             </div>
                           </div>
-                        )}
+                          <input
+                            type="checkbox"
+                            checked={debugTrace}
+                            onChange={(e) => setDebugTrace(e.target.checked)}
+                          />
+                        </label>
                       </div>
-                      {isUser && (
-                        <span className={`${styles.avatar} ${styles.userAvatar}`}>
-                          <Icon name="user" size={18} />
-                        </span>
-                      )}
-                    </article>
-                  );
-                })}
-                {messages.length === 1 && (
-                  <div className={styles.suggestions}>
-                    <span>Gợi ý câu hỏi</span>
-                    <div>
-                      {SUGGESTIONS.map((suggestion) => (
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`${styles.toolbarBtn} ${
+                      graphOpen ? styles.toolbarBtnActive : ""
+                    }`}
+                    aria-pressed={graphOpen}
+                    onClick={() => setGraphOpen((v) => !v)}
+                  >
+                    <Icon name="graph" size={15} />
+                    <span>Đồ thị ({graphNodeCount})</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </header>
+
+          {/* System / Archived Notices */}
+          {((health && !health.gemini_configured) ||
+            (view === "chat" && historyStatus === "archived")) && (
+            <div className={styles.bannerStack}>
+              {health && !health.gemini_configured && (
+                <div className={`${styles.banner} ${styles.bannerWarn}`}>
+                  <div className={styles.bannerContent}>
+                    <Icon name="alert" size={16} />
+                    <span>
+                      Máy chủ chưa nhận khóa <strong>GEMINI_API_KEY</strong>{" "}
+                      trong <code>backend/.env</code>. Bạn vẫn xem được lịch sử,
+                      nhưng lập chỉ mục và hỏi đáp AI cần cấu hình khóa này.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {view === "chat" && historyStatus === "archived" && (
+                <div className={`${styles.banner} ${styles.bannerInfo}`}>
+                  <div className={styles.bannerContent}>
+                    <Icon name="archive" size={16} />
+                    <span>
+                      Phiên tra cứu này đang ở trạng thái{" "}
+                      <strong>Lưu trữ</strong>. Hệ thống sẽ tự động mở lại khi
+                      bạn đặt câu hỏi tiếp, hoặc bấm mở lại ngay.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={styles.bannerBtn}
+                    onClick={() => void handleReopenActive()}
+                  >
+                    <Icon name="reopen" size={14} />
+                    Mở lại phiên
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ==================== VIEW: HISTORY OR TRASH ==================== */}
+          {view === "history" || view === "trash" ? (
+            <div className={styles.managerWrap}>
+              <div className={styles.managerInner}>
+                {error && (
+                  <div className={styles.errorAlert} role="alert">
+                    <div className={styles.errorAlertLeft}>
+                      <Icon name="alert" size={16} />
+                      <span>{error}</span>
+                    </div>
+                    <button
+                      type="button"
+                      className={styles.errorDismiss}
+                      aria-label="Đóng thông báo lỗi"
+                      onClick={() => setError("")}
+                    >
+                      <Icon name="close" size={15} />
+                    </button>
+                  </div>
+                )}
+
+                <div className={styles.managerControls}>
+                  <div className={styles.searchBox}>
+                    <Icon name="search" size={16} />
+                    <input
+                      type="text"
+                      value={historySearch}
+                      onChange={(e) => setHistorySearch(e.target.value)}
+                      placeholder={
+                        view === "trash"
+                          ? "Tìm theo tiêu đề hoặc mã người dùng…"
+                          : "Tìm kiếm cuộc trò chuyện theo tiêu đề…"
+                      }
+                      aria-label="Tìm kiếm cuộc trò chuyện"
+                    />
+                    {historySearch && (
+                      <button
+                        type="button"
+                        className={styles.errorDismiss}
+                        aria-label="Xóa từ khóa tìm kiếm"
+                        onClick={() => setHistorySearch("")}
+                      >
+                        <Icon name="close" size={15} />
+                      </button>
+                    )}
+                  </div>
+
+                  {view === "history" && (
+                    <div className={styles.filterTabs} role="tablist">
+                      {(
+                        [
+                          ["all", "Tất cả"],
+                          ["active", "Đang mở"],
+                          ["archived", "Đã lưu trữ"],
+                        ] as const
+                      ).map(([key, label]) => (
                         <button
+                          key={key}
                           type="button"
-                          key={suggestion}
-                          onClick={() => {
-                            setDraft(suggestion);
-                            textareaRef.current?.focus();
-                          }}
+                          role="tab"
+                          aria-selected={historyFilter === key}
+                          className={`${styles.filterTab} ${
+                            historyFilter === key ? styles.filterTabActive : ""
+                          }`}
+                          onClick={() => setHistoryFilter(key)}
                         >
-                          <Icon name="sparkle" size={16} />
-                          {suggestion}
+                          {label}
                         </button>
                       ))}
                     </div>
+                  )}
+                </div>
+
+                {isHistoryListLoading ? (
+                  <div className={styles.emptyManager}>
+                    Đang tải danh sách phiên tra cứu…
                   </div>
-                )}
-                {isLoading && (
-                  <article
-                    className={`${styles.messageRow} ${styles.assistantRow}`}
-                  >
-                    <span className={`${styles.avatar} ${styles.botAvatar}`}>
-                      <Icon name="bot" size={18} />
-                    </span>
-                    <div className={`${styles.bubble} ${styles.assistantBubble}`}>
-                      <div className={styles.typing} aria-label="Đang trả lời">
-                        <span />
-                        <span />
-                        <span />
-                      </div>
+                ) : view === "history" ? (
+                  filteredHistoryList.length === 0 ? (
+                    <div className={styles.emptyManager}>
+                      {historySearch || historyFilter !== "all"
+                        ? "Không tìm thấy phiên tra cứu nào khớp bộ lọc hiện tại."
+                        : "Bạn chưa có phiên tra cứu nào được lưu."}
                     </div>
-                  </article>
-                )}
-                <div ref={bottomRef} />
-              </div>
-            </div>
-            <div className={styles.composerDock}>
-              <div className={styles.composerInner}>
-                {pendingNames.length > 0 && (
-                  <div className={styles.pendingFiles}>
-                    {pendingNames.map((name) => (
-                      <span key={name}>
-                        <Icon name="file" size={14} />
-                        {name}
-                      </span>
+                  ) : (
+                    <div className={styles.historyCardList}>
+                      {filteredHistoryList.map((item) => {
+                        const isCurrent = item.history_id === historyId;
+                        const isConfirming =
+                          confirmDeleteHistoryId === item.history_id;
+
+                        return (
+                          <article
+                            key={item.history_id}
+                            className={`${styles.historyCard} ${
+                              isCurrent ? styles.historyCardActive : ""
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              className={styles.historyCardMain}
+                              onClick={() =>
+                                void openConversation(item.history_id)
+                              }
+                            >
+                              <div className={styles.historyCardTitleRow}>
+                                <span className={styles.historyCardTitle}>
+                                  {item.title || "Cuộc trò chuyện mới"}
+                                </span>
+                                {isCurrent && (
+                                  <span className={styles.archivedTag}>
+                                    Đang mở
+                                  </span>
+                                )}
+                                {item.status === "archived" && (
+                                  <span className={styles.archivedTag}>
+                                    Đã lưu trữ
+                                  </span>
+                                )}
+                              </div>
+                              <div className={styles.historyCardMeta}>
+                                Cập nhật: {formatDateTime(item.updated_at)} · Tạo
+                                lúc: {formatDateTime(item.created_at)}
+                              </div>
+                            </button>
+
+                            <div className={styles.historyCardActions}>
+                              <button
+                                type="button"
+                                className={styles.rowBtn}
+                                onClick={() => void toggleArchiveFromList(item)}
+                              >
+                                <Icon
+                                  name={
+                                    item.status === "archived"
+                                      ? "reopen"
+                                      : "archive"
+                                  }
+                                  size={14}
+                                />
+                                <span>
+                                  {item.status === "archived"
+                                    ? "Mở lại"
+                                    : "Lưu trữ"}
+                                </span>
+                              </button>
+
+                              {isConfirming ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className={styles.rowBtnDanger}
+                                    onClick={() =>
+                                      void deleteConversation(item.history_id)
+                                    }
+                                  >
+                                    Xác nhận xóa
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className={styles.rowBtn}
+                                    onClick={() =>
+                                      setConfirmDeleteHistoryId(null)
+                                    }
+                                  >
+                                    Hủy
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className={styles.rowBtn}
+                                  aria-label={`Xóa ${item.title || "cuộc trò chuyện"}`}
+                                  onClick={() =>
+                                    setConfirmDeleteHistoryId(item.history_id)
+                                  }
+                                >
+                                  <Icon name="trash" size={14} />
+                                  <span>Xóa</span>
+                                </button>
+                              )}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : filteredDeletedList.length === 0 ? (
+                  <div className={styles.emptyManager}>
+                    Thùng rác hiện đang trống.
+                  </div>
+                ) : (
+                  <div className={styles.historyCardList}>
+                    {filteredDeletedList.map((item) => (
+                      <article
+                        key={item.history_id}
+                        className={styles.historyCard}
+                      >
+                        <div className={styles.historyCardMain}>
+                          <div className={styles.historyCardTitleRow}>
+                            <span className={styles.historyCardTitle}>
+                              {item.title || "Cuộc trò chuyện mới"}
+                            </span>
+                          </div>
+                          <div className={styles.historyCardMeta}>
+                            Đã xóa lúc: {formatDateTime(item.deleted_at)} · Người
+                            dùng: <code>{item.user_id.slice(0, 12)}…</code>
+                          </div>
+                        </div>
+                        <div className={styles.historyCardActions}>
+                          <button
+                            type="button"
+                            className={styles.rowBtnSuccess}
+                            onClick={() =>
+                              void restoreFromTrash(item.history_id)
+                            }
+                          >
+                            <Icon name="reopen" size={14} />
+                            <span>Khôi phục</span>
+                          </button>
+                        </div>
+                      </article>
                     ))}
                   </div>
                 )}
-                {error && (
-                  <div className={styles.errorMessage} role="alert">
-                    <Icon name="alert" size={15} />
-                    {error}
-                  </div>
-                )}
-                <div className={styles.composer}>
-                  <button
-                    type="button"
-                    className={styles.attachButton}
-                    aria-label="Đính kèm tài liệu"
-                    onClick={() => inputRef.current?.click()}
-                    disabled={isUploading || isLoading || isHistoryLoading}
-                  >
-                    <Icon name="clip" size={20} />
-                  </button>
-                  <textarea
-                    ref={textareaRef}
-                    value={draft}
-                    rows={1}
-                    placeholder={
-                      readyDocuments.length
-                        ? "Hỏi bất cứ điều gì về tài liệu…"
-                        : isUploading
-                          ? "Đang lập chỉ mục tài liệu…"
-                          : "Upload file trước khi chat"
-                    }
-                    onChange={(event) => setDraft(event.target.value)}
-                    onKeyDown={onComposerKeyDown}
-                    disabled={isHistoryLoading}
-                  />
-                  <button
-                    type="button"
-                    className={styles.sendButton}
-                    aria-label="Gửi câu hỏi"
-                    disabled={
-                      !draft.trim() ||
-                      isLoading ||
-                      isUploading ||
-                      isHistoryLoading
-                    }
-                    onClick={() => void sendMessage()}
-                  >
-                    <Icon name="send" size={19} />
-                  </button>
-                </div>
-                <p className={styles.composerHint}>
-                  Enter để gửi · Shift + Enter để xuống dòng
-                </p>
               </div>
             </div>
-          </section>
-        )}
+          ) : (
+            /* ==================== VIEW: CHAT WORKSPACE ==================== */
+            <>
+              <div className={styles.messageScroller}>
+                <div className={styles.messageContainer}>
+                  {/* Onboarding Empty State */}
+                  {messages.length === 0 && !isAsking && (
+                    <section className={styles.heroCard}>
+                      <div className={styles.heroHeader}>
+                        <SlawEmblem size={42} />
+                        <div className={styles.heroCopy}>
+                          <h2>
+                            {readyDocuments.length > 0
+                              ? "Văn bản đã sẵn sàng để tra cứu & đối chứng"
+                              : documents.length > 0
+                                ? "Hệ thống đang xử lý văn bản pháp luật của bạn"
+                                : "Bắt đầu phiên phân tích văn bản pháp luật"}
+                          </h2>
+                          <p>
+                            {readyDocuments.length > 0
+                              ? `Đã lập chỉ mục thành công ${readyDocuments.length} văn bản. Chọn một mẫu câu hỏi pháp lý bên dưới hoặc nhập yêu cầu cụ thể của bạn.`
+                              : "Tải lên tối đa 5 văn bản PDF có lớp văn bản. SLAW phân đoạn theo Chương, Mục, Điều và chỉ trả lời khi xác thực được trích dẫn hợp lệ từ tài liệu."}
+                          </p>
+                        </div>
+                      </div>
 
-        {isDragging && (
-          <div className={styles.dropOverlay}>
-            <Icon name="upload" size={40} />
-            <strong>Thả tài liệu vào đây</strong>
-            <span>PDF, DOCX, TXT, MD, CSV, JSON</span>
+                      {documents.length === 0 ? (
+                        <>
+                          <div className={styles.workflowSteps}>
+                            <div className={styles.stepBox}>
+                              <span className={styles.stepNum}>Bước 1</span>
+                              <strong>Tải PDF có lớp văn bản</strong>
+                              <span>
+                                Hỗ trợ Luật, Nghị định, Thông tư… tối đa 10
+                                MB/tệp (PDF scan cần OCR trước).
+                              </span>
+                            </div>
+                            <div className={styles.stepBox}>
+                              <span className={styles.stepNum}>Bước 2</span>
+                              <strong>Lập chỉ mục &amp; Đồ thị</strong>
+                              <span>
+                                Tự động tách Chương/Mục/Điều, nhận diện số hiệu
+                                và quan hệ sửa đổi – bãi bỏ.
+                              </span>
+                            </div>
+                            <div className={styles.stepBox}>
+                              <span className={styles.stepNum}>Bước 3</span>
+                              <strong>Hỏi đáp đối chứng nguồn</strong>
+                              <span>
+                                Truy hồi kết hợp Vector + BM25 + Reranker, kiểm
+                                chứng trích dẫn đến từng trang.
+                              </span>
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            className={styles.heroDropzone}
+                            onClick={() => fileInputRef.current?.click()}
+                            disabled={isUploading || isHistoryLoading}
+                          >
+                            <Icon name="upload" size={26} />
+                            <strong>
+                              Chọn tệp PDF từ máy hoặc kéo thả vào đây
+                            </strong>
+                            <span>
+                              Định dạng .pdf · Tối đa 5 tài liệu trong một phiên
+                              làm việc
+                            </span>
+                          </button>
+                        </>
+                      ) : readyDocuments.length === 0 ? (
+                        <div className={styles.stepBox}>
+                          <div className={styles.typingRow}>
+                            <span className={styles.typingDots}>
+                              <span />
+                              <span />
+                              <span />
+                            </span>
+                            <strong>
+                              {documents.some((d) => d.status === "processing")
+                                ? "Đang tách điều khoản, nhúng vector và dựng đồ thị pháp lý…"
+                                : "Tài liệu tải lên gặp lỗi trích xuất. Vui lòng kiểm tra thông báo lỗi ở cột bên trái và tải tệp PDF khác."}
+                            </strong>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className={styles.promptGrid}>
+                          {promptSuggestions.map((item) => (
+                            <button
+                              key={item.prompt}
+                              type="button"
+                              className={styles.promptCard}
+                              onClick={() => {
+                                setDraft(item.prompt);
+                                textareaRef.current?.focus();
+                              }}
+                            >
+                              <span className={styles.promptCategory}>
+                                <Icon name={item.icon} size={13} />
+                                {item.category}
+                              </span>
+                              <span className={styles.promptText}>
+                                {item.prompt}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  )}
+
+                  {/* Message Stream */}
+                  {messages.map((msg) => {
+                    const isUser = msg.role === "user";
+                    const sources = msg.sources ?? [];
+                    const attachments = msg.attachments ?? [];
+                    const allOpen = Boolean(expandedAllMessages[msg.id]);
+                    const coveragePct =
+                      typeof msg.trace?.citation_validation?.coverage ===
+                      "number"
+                        ? Math.round(
+                            msg.trace.citation_validation.coverage * 100,
+                          )
+                        : null;
+
+                    return (
+                      <article
+                        key={msg.id}
+                        className={`${styles.messageRow} ${
+                          isUser ? styles.userRow : styles.assistantRow
+                        }`}
+                      >
+                        {!isUser && (
+                          <span
+                            className={`${styles.avatar} ${styles.assistantAvatar}`}
+                            aria-hidden="true"
+                          >
+                            <Icon name="bot" size={18} />
+                          </span>
+                        )}
+
+                        <div className={styles.messageStack}>
+                          <div
+                            className={`${styles.bubble} ${
+                              isUser
+                                ? styles.userBubble
+                                : msg.error
+                                  ? `${styles.assistantBubble} ${styles.assistantBubbleError}`
+                                  : styles.assistantBubble
+                            }`}
+                          >
+                            {attachments.length > 0 && (
+                              <div className={styles.attachmentList}>
+                                {attachments.map((fileName) => (
+                                  <span
+                                    key={fileName}
+                                    className={styles.attachmentChip}
+                                  >
+                                    <Icon name="file" size={13} />
+                                    {fileName}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {isUser ? (
+                              <p>{msg.content}</p>
+                            ) : (
+                              <LegalMarkdown
+                                content={msg.content}
+                                sources={sources}
+                                onSelectSource={(idx) =>
+                                  jumpToSource(msg.id, idx)
+                                }
+                              />
+                            )}
+
+                            {!isUser && msg.trace && (
+                              <div className={styles.traceBar}>
+                                <span className={styles.tracePill}>
+                                  {formatQueryIntent(msg.trace.route)}
+                                </span>
+                                {coveragePct !== null && (
+                                  <span>Phủ trích dẫn: {coveragePct}%</span>
+                                )}
+                                {typeof msg.trace.total_time_ms === "number" && (
+                                  <span>
+                                    {(msg.trace.total_time_ms / 1000).toFixed(2)}s
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {!isUser && sources.length > 0 && (
+                              <div className={styles.sourcesSection}>
+                                <div className={styles.sourcesHeader}>
+                                  <span className={styles.sourcesTitle}>
+                                    <Icon name="shieldCheck" size={14} />
+                                    Nguồn đối chứng ({sources.length})
+                                  </span>
+                                  {sources.length > 1 && (
+                                    <button
+                                      type="button"
+                                      className={styles.textActionBtn}
+                                      onClick={() =>
+                                        setExpandedAllMessages((prev) => ({
+                                          ...prev,
+                                          [msg.id]: !allOpen,
+                                        }))
+                                      }
+                                    >
+                                      {allOpen
+                                        ? "Thu gọn nguồn"
+                                        : "Mở tất cả nguồn"}
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div className={styles.sourceGrid}>
+                                  {sources.map((src, idx) => {
+                                    const domId = `${msg.id}-src-${idx}`;
+                                    const isHighlighted =
+                                      highlightedSourceKey === domId;
+                                    const pageLabel =
+                                      src.page_number === src.page_end_number
+                                        ? `Trang ${src.page_number}`
+                                        : `Trang ${src.page_number}–${src.page_end_number}`;
+                                    const scoreLabel = formatScoreLabel(
+                                      src.score,
+                                    );
+
+                                    return (
+                                      <details
+                                        key={`${domId}-${allOpen ? "o" : "c"}`}
+                                        id={domId}
+                                        open={allOpen || undefined}
+                                        className={`${styles.sourceCard} ${
+                                          isHighlighted
+                                            ? styles.sourceCardHighlighted
+                                            : ""
+                                        }`}
+                                      >
+                                        <summary
+                                          className={styles.sourceSummary}
+                                        >
+                                          <span className={styles.sourceIndex}>
+                                            {idx + 1}
+                                          </span>
+                                          <strong
+                                            className={styles.sourceFile}
+                                            title={src.file_name}
+                                          >
+                                            {src.file_name}
+                                          </strong>
+                                          <span className={styles.sourceBadges}>
+                                            {src.dieu && (
+                                              <span
+                                                className={styles.dieuBadge}
+                                              >
+                                                {src.dieu}
+                                              </span>
+                                            )}
+                                            <span className={styles.pageBadge}>
+                                              {pageLabel}
+                                            </span>
+                                            {scoreLabel && (
+                                              <span
+                                                className={styles.scoreBadge}
+                                              >
+                                                {scoreLabel}
+                                              </span>
+                                            )}
+                                          </span>
+                                        </summary>
+                                        <p className={styles.sourceExcerpt}>
+                                          {src.excerpt}
+                                        </p>
+                                      </details>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
+                          <div className={styles.messageFooter}>
+                            {msg.createdAt && (
+                              <span>{formatShortTime(msg.createdAt)}</span>
+                            )}
+                            {!isUser && !msg.error && (
+                              <button
+                                type="button"
+                                className={styles.msgActionBtn}
+                                onClick={() =>
+                                  void copyAnswer(msg.id, msg.content)
+                                }
+                              >
+                                <Icon
+                                  name={
+                                    copiedMessageId === msg.id
+                                      ? "check"
+                                      : "copy"
+                                  }
+                                  size={13}
+                                />
+                                <span>
+                                  {copiedMessageId === msg.id
+                                    ? "Đã sao chép"
+                                    : "Sao chép"}
+                                </span>
+                              </button>
+                            )}
+                            {!isUser && msg.retryQuestion && (
+                              <button
+                                type="button"
+                                className={styles.msgActionBtn}
+                                onClick={() =>
+                                  void submitQuestion(msg.retryQuestion)
+                                }
+                              >
+                                <Icon name="refresh" size={13} />
+                                <span>Thử hỏi lại</span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {isUser && (
+                          <span
+                            className={`${styles.avatar} ${styles.userAvatar}`}
+                            aria-hidden="true"
+                          >
+                            {currentUser
+                              ? userInitials(currentUser.full_name)
+                              : "BN"}
+                          </span>
+                        )}
+                      </article>
+                    );
+                  })}
+
+                  {isAsking && (
+                    <article
+                      className={`${styles.messageRow} ${styles.assistantRow}`}
+                    >
+                      <span
+                        className={`${styles.avatar} ${styles.assistantAvatar}`}
+                        aria-hidden="true"
+                      >
+                        <Icon name="bot" size={18} />
+                      </span>
+                      <div className={styles.messageStack}>
+                        <div
+                          className={`${styles.bubble} ${styles.assistantBubble}`}
+                        >
+                          <div
+                            className={styles.typingRow}
+                            role="status"
+                            aria-live="polite"
+                          >
+                            <span className={styles.typingDots}>
+                              <span />
+                              <span />
+                              <span />
+                            </span>
+                            <span>
+                              Đang truy hồi điều khoản và kiểm chứng trích dẫn…
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    </article>
+                  )}
+
+                  <div ref={bottomRef} />
+                </div>
+              </div>
+
+              {/* Composer */}
+              <div className={styles.composerDock}>
+                <div className={styles.composerCard}>
+                  {pendingNames.length > 0 && (
+                    <div className={styles.pendingStrip}>
+                      {pendingNames.map((name) => (
+                        <span key={name} className={styles.pendingChip}>
+                          <Icon name="file" size={13} />
+                          {name}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {error && (
+                    <div className={styles.errorAlert} role="alert">
+                      <div className={styles.errorAlertLeft}>
+                        <Icon name="alert" size={16} />
+                        <span>{error}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className={styles.errorDismiss}
+                        aria-label="Đóng thông báo lỗi"
+                        onClick={() => setError("")}
+                      >
+                        <Icon name="close" size={15} />
+                      </button>
+                    </div>
+                  )}
+
+                  <div className={styles.composerInputRow}>
+                    <button
+                      type="button"
+                      className={styles.attachBtn}
+                      aria-label="Tải thêm văn bản PDF"
+                      title="Tải thêm văn bản PDF"
+                      onClick={() => fileInputRef.current?.click()}
+                      disabled={
+                        isUploading ||
+                        isAsking ||
+                        isHistoryLoading ||
+                        activeDocCount >= MAX_FILES
+                      }
+                    >
+                      <Icon name="clip" size={18} />
+                    </button>
+
+                    <textarea
+                      ref={textareaRef}
+                      className={styles.textarea}
+                      rows={1}
+                      maxLength={4000}
+                      value={draft}
+                      placeholder={
+                        readyDocuments.length > 0
+                          ? "Đặt câu hỏi về điều khoản, hiệu lực hoặc so sánh các văn bản đã tải lên…"
+                          : isUploading || hasBackgroundWork
+                            ? "Đang lập chỉ mục tài liệu, bạn có thể soạn sẵn câu hỏi…"
+                            : "Tải lên ít nhất 1 văn bản PDF để bắt đầu hỏi đáp…"
+                      }
+                      onChange={(e) => setDraft(e.target.value)}
+                      onKeyDown={handleComposerKeyDown}
+                      disabled={isHistoryLoading}
+                    />
+
+                    <button
+                      type="button"
+                      className={styles.sendBtn}
+                      aria-label="Gửi câu hỏi"
+                      title="Gửi câu hỏi (Enter)"
+                      disabled={
+                        !draft.trim() ||
+                        !readyDocuments.length ||
+                        isAsking ||
+                        isUploading ||
+                        isHistoryLoading
+                      }
+                      onClick={() => void submitQuestion()}
+                    >
+                      <Icon name="send" size={17} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className={styles.composerMeta}>
+                  <span>Enter để gửi · Shift + Enter để xuống dòng</span>
+                  <span>
+                    SLAW chỉ trả lời dựa trên nguồn tài liệu của phiên
+                    {draft.length > 3200 ? ` · ${draft.length}/4000` : ""}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
+        </main>
+
+        {/* ==================== RIGHT LEGAL GRAPH PANEL ==================== */}
+        {graphOpen && (
+          <div className={styles.graphDrawer}>
+            <LegalGraphPanel
+              historyId={historyId}
+              graph={activeLegalGraph}
+              uploadedDocuments={documents}
+              isRefreshing={isGraphRefreshing}
+              rebuildingDocId={rebuildingDocId}
+              onRefresh={() => {
+                if (historyId) void refreshLegalGraph(historyId);
+              }}
+              onRebuildUpload={(docId) => void handleRebuildGraph(docId)}
+              onAskAbout={(prompt) => {
+                setView("chat");
+                setDraft(prompt);
+                requestAnimationFrame(() => textareaRef.current?.focus());
+              }}
+              onClose={() => setGraphOpen(false)}
+            />
           </div>
         )}
-        <input
-          ref={inputRef}
-          className={styles.hiddenInput}
-          type="file"
-          multiple
-          accept=".pdf"
-          onChange={(event) => {
-            void addFiles(event.target.files);
-            event.target.value = "";
-          }}
-        />
-      </section>
+      </div>
+
+      {/* Drag & Drop Overlay */}
+      {isDragging && (
+        <div className={styles.dropOverlay}>
+          <Icon name="upload" size={40} />
+          <strong>Thả văn bản PDF vào không gian làm việc</strong>
+          <span>
+            Chỉ hỗ trợ định dạng .PDF có lớp văn bản · Tối đa 10 MB/tệp (tối đa{" "}
+            {MAX_FILES} tệp/phiên)
+          </span>
+        </div>
+      )}
+
+      <input
+        ref={fileInputRef}
+        className={styles.hiddenInput}
+        type="file"
+        multiple
+        accept=".pdf,application/pdf"
+        onChange={(event) => {
+          void addFiles(event.target.files);
+          event.target.value = "";
+        }}
+      />
+    </div>
     </main>
   );
-  }
+}

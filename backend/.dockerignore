@@ -1,0 +1,7 @@
+*
+!app/
+!tests/
+!requirements*.txt
+!pytest.ini
+**/__pycache__
+**/*.pyc

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from psycopg_pool import ConnectionPool
+
 from app.clients.gemini_client import GeminiClient
 from app.core.config import Settings
 from app.core.logging import get_logger
@@ -54,30 +56,17 @@ class AppContainer:
     legal_graph_service: LegalGraphService
 
 
-def build_container(settings: Settings) -> AppContainer:
-    histories = HistoryRepository(settings.sqlite_path)
-
-    users = UserRepository(settings.sqlite_path)
-    legal_graphs = LegalGraphRepository(settings.sqlite_path)
+def build_container(settings: Settings, pool: ConnectionPool) -> AppContainer:
+    histories = HistoryRepository(pool)
+    users = UserRepository(pool)
+    legal_graphs = LegalGraphRepository(pool)
 
     auth = AuthService(
         user_repository=users,
         jwt_secret=settings.jwt_secret,
         jwt_algorithm=settings.jwt_algorithm,
     )
-    vectors = VectorRepository(
-        settings.chroma_persist_dir,
-        settings.chroma_collection_name,
-        settings.embedding_model,
-        settings.embedding_provider,
-        settings.embedding_dimension,
-    )
-    for assignment in legal_graphs.list_document_type_assignments():
-        vectors.update_document_metadata(
-            str(assignment["history_id"]),
-            str(assignment["upload_document_id"]),
-            document_type=assignment.get("document_type"),
-        )
+    vectors = VectorRepository(pool)
     gemini = GeminiClient(
         settings.gemini_api_key,
         settings.gemini_retry_count,
@@ -121,7 +110,6 @@ def build_container(settings: Settings) -> AppContainer:
     )
     history_service = HistoryService(
         histories,
-        vectors,
         get_logger("slaw.history"),
         max_documents=settings.max_history_documents,
     )

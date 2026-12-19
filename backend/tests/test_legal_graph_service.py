@@ -1,8 +1,6 @@
 import json
-import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
 from pathlib import Path
 
 from app.domain.models import ChunkDetail
@@ -11,6 +9,7 @@ from app.repositories.legal_graph_repository import LegalGraphRepository
 from app.repositories.user_repository import UserRepository
 from app.services.legal_graph_service import LegalGraphService
 from app.services.legal_effect_service import LegalEffectService
+from tests.postgres import database_for
 
 
 class FakeGeminiClient:
@@ -27,8 +26,7 @@ class LegalGraphServiceTests(unittest.TestCase):
         root = Path(self.temp_directory.name)
         self.file_path = root / "nghi_dinh.pdf"
         self.file_path.write_bytes(b"fixture")
-        database = root / "state.db"
-        self.database = database
+        database = database_for(self)
         user = UserRepository(database).create_user("Test", "graph@example.com", "hash")
         self.histories = HistoryRepository(database)
         self.history = self.histories.create_history(user["id"], "Graph")
@@ -188,27 +186,11 @@ class LegalGraphServiceTests(unittest.TestCase):
         self.assertNotEqual(first_page[0]["id"], second_page[0]["id"])
         self.assertEqual(self.graph.count("legal_documents", self.history.id), 2)
 
-    def test_migrates_legacy_relation_effective_date_column(self) -> None:
+    def test_persists_relation_effective_date(self) -> None:
         service = LegalGraphService(self.graph, FakeGeminiClient(self._payload(self.chunk.text)), "test")
         service.ingest(self.history.id, self.upload.id, self.file_path, "v1.pdf", [self.chunk], "09")
-        with closing(sqlite3.connect(self.database)) as connection:
-            connection.execute(
-                "ALTER TABLE legal_relations RENAME COLUMN relation_effective_date TO effective_date"
-            )
-            connection.commit()
-
-        migrated = LegalGraphRepository(self.database)
-
-        with closing(sqlite3.connect(self.database)) as connection:
-            columns = {
-                row[1] for row in connection.execute(
-                    "PRAGMA table_info(legal_relations)"
-                ).fetchall()
-            }
-        self.assertIn("relation_effective_date", columns)
-        self.assertNotIn("effective_date", columns)
         self.assertEqual(
-            migrated.list_relations(self.history.id)[0]["relation_effective_date"],
+            self.graph.list_relations(self.history.id)[0]["relation_effective_date"],
             "2026-02-01",
         )
 

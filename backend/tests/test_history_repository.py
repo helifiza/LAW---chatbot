@@ -1,23 +1,18 @@
-import sqlite3
-import tempfile
 import unittest
-from pathlib import Path
 
 from app.domain.models import DocumentStatus, MessageRole
 from app.repositories.history_repository import HistoryRepository
 from app.repositories.user_repository import UserRepository
+from tests.postgres import database_for
 
 
 class HistoryRepositoryTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_directory = tempfile.TemporaryDirectory()
-        database = Path(self.temp_directory.name) / "test.db"
-        user = UserRepository(database).create_user("Test", "test@example.com", "hash")
+        database = database_for(self)
+        self.users = UserRepository(database)
+        user = self.users.create_user("Test", "test@example.com", "hash")
         self.user_id = user["id"]
         self.repository = HistoryRepository(database)
-
-    def tearDown(self) -> None:
-        self.temp_directory.cleanup()
 
     def test_history_keeps_documents_and_history(self) -> None:
         history = self.repository.create_history(self.user_id, "Test")
@@ -57,30 +52,10 @@ class HistoryRepositoryTests(unittest.TestCase):
             [history.id],
         )
 
-    def test_existing_database_is_migrated_with_deleted_at(self) -> None:
-        legacy_database = Path(self.temp_directory.name) / "legacy.db"
-        connection = sqlite3.connect(legacy_database)
-        try:
-            connection.execute(
-                """CREATE TABLE history (
-                    id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'active',
-                    title TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                )"""
-            )
-            connection.commit()
-        finally:
-            connection.close()
-
-        migrated_repository = HistoryRepository(legacy_database)
-        with migrated_repository._connection() as connection:
-            columns = [
-                row["name"] for row in connection.execute("PRAGMA table_info(history)")
-            ]
-        self.assertIn("deleted_at", columns)
+    def test_case_insensitive_email_is_unique(self) -> None:
+        self.assertEqual(self.users.find_by_email("TEST@EXAMPLE.COM")["id"], self.user_id)
+        with self.assertRaisesRegex(ValueError, "Email"):
+            self.users.create_user("Duplicate", " Test@Example.com ", "hash")
 
 
 if __name__ == "__main__":

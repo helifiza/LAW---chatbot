@@ -9,7 +9,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api.routers import admin_histories, auth, chat, documents, health, histories, legal_graph
-from app.container import AppContainer, build_container
+from app.container import build_container
+from app.repositories.database import open_database
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.logging import configure_logging
@@ -23,15 +24,17 @@ logger = logging.getLogger("slaw.api")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    container = build_container(settings)
-    app.state.container = container
-
-    try:
-        yield
-    finally:
-        container.gemini_client.close()
-        container.vector_repository.close()
-        logger.info("SLaw API dừng")
+    with open_database(
+        settings.database_url, settings.embedding_provider,
+        settings.embedding_model, settings.embedding_dimension,
+    ) as pool:
+        container = build_container(settings, pool)
+        app.state.container = container
+        try:
+            yield
+        finally:
+            container.gemini_client.close()
+            logger.info("SLaw API dừng")
 
 
 app = FastAPI(

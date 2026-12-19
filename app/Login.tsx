@@ -4,12 +4,13 @@ import "./Login.css";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState, type FormEvent } from "react";
-import { login } from "./Home/api";
+import { login, saveStoredUser } from "./Home/api";
 
 export default function LoginPage() {
   const router = useRouter();
   const [showPassword, setShowPassword] = useState(false);
   const [message, setMessage] = useState("");
+  const [isError, setIsError] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -17,19 +18,27 @@ export default function LoginPage() {
     if (isSubmitting) return;
 
     const form = event.currentTarget;
-    const email = (form.elements.namedItem("email") as HTMLInputElement).value;
-    const password = (form.elements.namedItem("password") as HTMLInputElement).value;
+    const email = (
+      form.elements.namedItem("email") as HTMLInputElement
+    ).value.trim();
+    const password = (form.elements.namedItem("password") as HTMLInputElement)
+      .value;
 
     setIsSubmitting(true);
     setMessage("");
+    setIsError(false);
 
     try {
       const result = await login(email, password);
-      window.localStorage.setItem("slaw.user", JSON.stringify(result.user));
+      saveStoredUser(result.user);
+      setIsError(false);
       setMessage("Đăng nhập thành công. Đang chuyển đến trang chính…");
       router.push("/Home");
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "Đăng nhập thất bại.");
+      setIsError(true);
+      setMessage(
+        error instanceof Error ? error.message : "Đăng nhập thất bại.",
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -46,8 +55,8 @@ export default function LoginPage() {
               <span>Việt Nam</span>
             </h1>
             <p className="brand-description">
-              Tra cứu thông tin, đặt câu hỏi và nhận hỗ trợ pháp lý một cách
-              dễ dàng.
+              Tra cứu thông tin, đặt câu hỏi và nhận hỗ trợ pháp lý một cách dễ
+              dàng.
             </p>
           </div>
 
@@ -108,25 +117,45 @@ export default function LoginPage() {
                   <input type="checkbox" name="remember" />
                   <span>Ghi nhớ đăng nhập</span>
                 </label>
-                <a href="#forgot-password">Quên mật khẩu?</a>
+                <a
+                  href="#forgot-password"
+                  onClick={(event) => {
+                    event.preventDefault();
+                    setIsError(false);
+                    setMessage(
+                      "Vui lòng liên hệ quản trị viên hoặc support@slaw.vn để được hỗ trợ đặt lại mật khẩu.",
+                    );
+                  }}
+                >
+                  Quên mật khẩu?
+                </a>
               </div>
 
-              <button className="submit-button" type="submit" disabled={isSubmitting}>
+              <button
+                className="submit-button"
+                type="submit"
+                disabled={isSubmitting}
+              >
                 {isSubmitting ? "Đang đăng nhập…" : "Đăng nhập"}
               </button>
 
               <p className="signup-copy">
                 Chưa có tài khoản? <Link href="/SignUp">Đăng ký ngay</Link>
               </p>
-              <p className="form-message" role="status" aria-live="polite">
+              <p
+                className={`form-message ${isError ? "is-error" : ""}`}
+                role={isError ? "alert" : "status"}
+                aria-live="polite"
+              >
                 {message}
               </p>
             </form>
           </div>
 
           <p className="legal-copy">
-            Khi tiếp tục, bạn đồng ý với Điều khoản sử dụng và Chính sách bảo
-            mật của SLaw.
+            Khi tiếp tục, bạn đồng ý với{" "}
+            <Link href="/terms">Điều khoản sử dụng</Link> và{" "}
+            <Link href="/privacy">Chính sách bảo mật</Link> của SLaw.
           </p>
         </div>
       </section>

@@ -1,74 +1,15 @@
 from __future__ import annotations
 
-import sqlite3
 import uuid
-from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+
+from psycopg.errors import UniqueViolation
+
+from app.repositories.database import Repository
 
 
-class UserRepository:
-    """Lưu và truy xuất tài khoản người dùng trong SQLite."""
-
-    def __init__(self, database_path: Path) -> None:
-        self.database_path = Path(database_path)
-
-        # Tự tạo thư mục chứa database nếu chưa tồn tại.
-        self.database_path.parent.mkdir(
-            parents=True,
-            exist_ok=True,
-        )
-
-        # Tự tạo bảng users khi repository được khởi tạo.
-        self._initialize_schema()
-
-    @contextmanager
-    def _connection(self) -> Iterator[sqlite3.Connection]:
-        """
-        Mở kết nối SQLite.
-
-        - Tự commit khi thao tác thành công.
-        - Rollback nếu có lỗi.
-        - Luôn đóng kết nối sau khi sử dụng.
-        """
-        connection = sqlite3.connect(
-            self.database_path,
-            timeout=30,
-        )
-
-        # Cho phép truy cập dữ liệu bằng tên cột:
-        # row["email"] thay vì row[2].
-        connection.row_factory = sqlite3.Row
-
-        connection.execute("PRAGMA foreign_keys = ON")
-
-        try:
-            yield connection
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            connection.close()
-
-    def _initialize_schema(self) -> None:
-        """Tạo bảng users nếu bảng chưa tồn tại."""
-        with self._connection() as connection:
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS users (
-                    id TEXT PRIMARY KEY,
-                    full_name TEXT NOT NULL,
-                    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                    password_hash TEXT NOT NULL,
-                    role TEXT NOT NULL DEFAULT 'user',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                """
-            )
-
+class UserRepository(Repository):
     @staticmethod
     def _normalize_email(email: str) -> str:
         """
@@ -80,8 +21,7 @@ class UserRepository:
         return email.strip().lower()
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-        """Chuyển một dòng SQLite thành dictionary."""
+    def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         return {
             "id": row["id"],
             "full_name": row["full_name"],
@@ -135,7 +75,7 @@ class UserRepository:
                         created_at,
                         updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """,
                     (
                         user_id,
@@ -148,16 +88,9 @@ class UserRepository:
                     ),
                 )
 
-        except sqlite3.IntegrityError as error:
-            # Trường hợp email đã tồn tại.
-            if (
-                "users.email" in str(error)
-                or "UNIQUE constraint failed" in str(error)
-            ):
-                raise ValueError(
-                    "Email này đã được đăng ký."
-                ) from error
-
+        except UniqueViolation as error:
+            if error.diag.constraint_name == "users_email_lower":
+                raise ValueError("Email này đã được đăng ký.") from error
             raise
 
         # Không trả password_hash về frontend.
@@ -194,7 +127,7 @@ class UserRepository:
                     created_at,
                     updated_at
                 FROM users
-                WHERE email = ?
+                WHERE lower(email) = %s
                 LIMIT 1
                 """,
                 (normalized_email,),
@@ -226,7 +159,7 @@ class UserRepository:
                     created_at,
                     updated_at
                 FROM users
-                WHERE id = ?
+                WHERE id = %s
                 LIMIT 1
                 """,
                 (user_id,),

@@ -17,20 +17,17 @@ from app.domain.models import (
     HistoryStatus,
 )
 from app.repositories.history_repository import HistoryRepository
-from app.repositories.vector_repository import VectorRepository
 
 
 class HistoryService:
     def __init__(
         self,
         repository: HistoryRepository,
-        vector_repository: VectorRepository,
         logger: logging.Logger | None = None,
         *,
         max_documents: int = 5,
     ) -> None:
         self.repository = repository
-        self.vector_repository = vector_repository
         self.logger = logger or logging.getLogger(__name__)
         self.max_documents = max_documents
 
@@ -113,7 +110,6 @@ class HistoryService:
         document = self.repository.get_document(document_id)
         if document is None or document.history_id != history_id:
             raise DocumentNotFoundError("Không tìm thấy tài liệu trong phiên")
-        self.vector_repository.delete_document(history_id, document_id)
         self.repository.delete_document(history_id, document_id)
         self.logger.info(
             "Xóa tài liệu | history=%s document=%s", history_id, document_id
@@ -122,7 +118,6 @@ class HistoryService:
     def clear_documents(self, history_id: str) -> None:
         self.require_active(history_id)
         for document in self.repository.list_documents(history_id):
-            self.vector_repository.delete_document(history_id, document.id)
             self.repository.delete_document(history_id, document.id)
 
     def delete_history(self, history_id: str) -> None:

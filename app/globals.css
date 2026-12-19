@@ -1,16 +1,90 @@
 @import "tailwindcss";
 
 :root {
-  --background: #5b83e3;
-  --foreground: #17213b;
+  color-scheme: light;
 
+  /* Original SLaw Brand & Workspace Palette */
   --blue: #5b83e3;
   --blue-dark: #315ebd;
   --blue-soft: #adc2f1;
-  --ink: #17213b;
-  --muted: #667085;
-  --line: #d8deea;
+  --slaw-blue: #5b83e3;
+  --slaw-blue-dark: #315ebd;
+  --slaw-blue-soft: #adc2f1;
+
+  --canvas: #cbdaf0;
+  --workspace: #f5f7fc;
   --white: #ffffff;
+
+  --ink: #17213b;
+  --slaw-ink: #17213b;
+  --muted: #667085;
+  --slaw-muted: #667085;
+  --line: #d8deea;
+  --slaw-line: #d8deea;
+
+  --background: #ffffff;
+  --foreground: #17213b;
+
+  /* Mapped UI Tokens using Original SLaw Palette */
+  --font-sans: Inter, "Segoe UI", ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, Arial, Helvetica, sans-serif;
+  --font-serif: Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, SFMono-Regular, Menlo,
+    monospace;
+
+  --bg-canvas: #cbdaf0;
+  --bg-surface: #ffffff;
+  --bg-surface-2: #f8faff;
+  --bg-surface-3: #eef3fb;
+  --bg-elevated: #ffffff;
+  --bg-overlay: rgba(23, 33, 59, 0.34);
+
+  --accent: #5b83e3;
+  --accent-hover: #315ebd;
+  --accent-active: #274ea3;
+  --accent-soft: #eef3fe;
+  --accent-soft-hover: #e1ebfc;
+  --accent-border: #adc2f1;
+  --accent-contrast: #ffffff;
+
+  --text-primary: #17213b;
+  --text-secondary: #3f4f73;
+  --text-muted: #667085;
+  --text-subtle: #9399a7;
+
+  --border-subtle: #e7eaf0;
+  --border-default: #d8deea;
+  --border-strong: #bcc7dc;
+
+  --success-bg: #f3fbf7;
+  --success-border: #dfeee7;
+  --success-text: #34845f;
+  --success-dot: #34845f;
+
+  --warning-bg: #fff9eb;
+  --warning-border: #f5dfb0;
+  --warning-text: #946214;
+  --warning-dot: #d99026;
+
+  --danger-bg: #fff2f2;
+  --danger-border: #f1c5c5;
+  --danger-text: #b42318;
+  --danger-dot: #d64545;
+
+  --info-bg: #eef3fe;
+  --info-border: #c8d8f8;
+  --info-text: #315ebd;
+
+  --shadow-xs: 0 3px 10px rgba(25, 54, 126, 0.06);
+  --shadow-sm: 0 10px 24px -12px rgba(25, 54, 126, 0.18);
+  --shadow-md: 0 20px 44px -18px rgba(25, 54, 126, 0.24);
+  --shadow-lg: 0 28px 70px rgba(25, 54, 126, 0.25);
+  --focus-ring: 0 0 0 4px rgba(91, 131, 227, 0.16);
+
+  --radius-sm: 10px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --radius-xl: 28px;
 }
 
 @theme inline {
@@ -19,28 +93,56 @@
   --font-sans: Arial, Helvetica, sans-serif;
 }
 
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 html,
 body {
+  min-width: 320px;
   min-height: 100%;
 }
 
 body {
   margin: 0;
-  background-color: var(--blue);
+  background-color: var(--background);
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+button,
+input,
+textarea,
+select {
+  font: inherit;
 }
 
-body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+button,
+a,
+label,
+summary,
+input[type="checkbox"] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+a {
+  color: inherit;
+}
+
+::selection {
+  background: rgba(91, 131, 227, 0.22);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
